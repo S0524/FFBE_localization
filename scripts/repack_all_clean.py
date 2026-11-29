@@ -22,6 +22,7 @@ from ffbe_utils import sha256_file
 MAX_UNPACKED_BYTES = 1_800_000_000  # 每包解包上限 1.8 GB
 
 DAT_ARC_PAT = re.compile(r"^native/localized_texts/en/(Ver\d+_(.+\.dat))$")
+CPK_ARC_PAT = re.compile(r"^native/en/sd/(.+)/(Ver\d+_(.+\.cpk))$")
 
 # 已高度压缩的媒体/资源格式：直接 ZIP_STORED，跳过无效二次压缩
 STORED_EXTS = {
@@ -67,8 +68,9 @@ def _stream_copy_entry(
 def _collect_work_entries(
     work_dir: Path,
     official_dats: dict[str, set[str]],
+    official_cpks: dict[tuple[str, str], set[str]],
 ) -> tuple[dict[str, tuple[str, Path, int]], int]:
-    """收集 work 目录下的所有汉化产物，并同步展开到官方 .dat 的全部版本号。"""
+    """收集 work 目录下的所有汉化产物，并同步展开到官方 .dat 与 .cpk 的全部版本号。"""
     entries: dict[str, tuple[str, Path, int]] = {}
     zh_applied = 0
     mappings = [
@@ -104,6 +106,19 @@ def _collect_work_entries(
                 targets.add(p.name)
                 for tname in sorted(targets):
                     t_arc = f"native/localized_texts/en/{tname}"
+                    entries[t_arc] = ("file", p, fsz)
+                    zh_applied    += 1
+            elif (
+                arcname.startswith("native/en/sd/")
+                and "_" in p.name
+                and p.name.endswith(".cpk")
+            ):
+                rel_dir = rel[len("sd/"):].rsplit("/", 1)[0]
+                base_cpk = p.name.split("_", 1)[1]
+                targets = set(official_cpks.get((rel_dir, base_cpk), set()))
+                targets.add(p.name)
+                for tname in sorted(targets):
+                    t_arc = f"native/en/sd/{rel_dir}/{tname}"
                     entries[t_arc] = ("file", p, fsz)
                     zh_applied    += 1
             else:
@@ -264,11 +279,12 @@ def main():
         else:
             print(f"[警告] 缺少分包，已跳过: {fname}")
 
-    # 2. 扫描官方包去重 + 收集官方 .dat 全版本号 + 合并 registry.json
-    winners: dict[str, tuple[str, Path, int]] = {}
-    official_dats: dict[str, set[str]]        = {}
-    merged_registry: dict                     = {}
-    registry_arcname: str | None              = None
+    # 2. 扫描官方包去重 + 收集官方 .dat/.cpk 全版本号 + 合并 registry.json
+    winners: dict[str, tuple[str, Path, int]]        = {}
+    official_dats: dict[str, set[str]]               = {}
+    official_cpks: dict[tuple[str, str], set[str]]   = {}
+    merged_registry: dict                            = {}
+    registry_arcname: str | None                     = None
     total_seen = 0
 
     print(f"正在按顺序扫描 {len(zip_list)} 个官方分包并去重...")
@@ -294,21 +310,39 @@ def main():
                 if m:
                     full_name, token = m.group(1), m.group(2)
                     official_dats.setdefault(token, set()).add(full_name)
+                else:
+                    mc = CPK_ARC_PAT.match(name)
+                    if mc:
+                        rel_dir, full_name, base_cpk = mc.group(1), mc.group(2), mc.group(3)
+                        official_cpks.setdefault((rel_dir, base_cpk), set()).add(full_name)
 
                 winners[name] = ("zip", zp, info.file_size)
 
-    # 3. 叠加汉化产物（含 .dat 多版本号同步）
+    # 3. 叠加汉化产物（含 .dat/.cpk 多版本号同步 + 剔除被覆盖表的旧 prepared_tables 缓存）
     zh_applied = 0
     if args.work_out:
         work = Path(args.work_out)
         print(f"正在直接叠加汉化产物目录: {work} ...")
-        work_entries, zh_applied = _collect_work_entries(work, official_dats)
+        work_entries, zh_applied = _collect_work_entries(work, official_dats, official_cpks)
+        overridden_tokens: set[str] = set()
+        for arc in work_entries:
+            if (arc.startswith("native/mst/Ver") or arc.startswith("native/localized_texts/en/Ver")) and arc.endswith(".dat"):
+                fn = arc.rsplit("/", 1)[-1]
+                if "_" in fn:
+                    overridden_tokens.add(fn.split("_", 1)[1][:-4])
+        if overridden_tokens:
+            stale_prep = [
+                k for k in winners
+                if k.startswith("static/prepared_tables/Ver")
+                and "_" in k.rsplit("/", 1)[-1]
+                and k.rsplit("/", 1)[-1].split("_", 1)[1].split(".", 1)[0] in overridden_tokens
+            ]
+            for sk in stale_prep:
+                winners.pop(sk, None)
+            if stale_prep:
+                print(f"已自动剔除 {len(stale_prep)} 个被改写数据表的旧 prepared_tables 缓存。")
         winners.update(work_entries)
 
-    print(
-        f"扫描完成：官方总文件 {total_seen:,} 个 | 叠加汉化条目 {zh_applied:,} 个"
-        f" -> 最终保留 {len(winners):,} 个纯净文件"
-    )
 
     # 4. 按 1.8 GB 解包上限切分新分包
     items  = sorted(winners.items(), key=lambda x: x[0])

@@ -26,7 +26,7 @@ FFBE_localization/
 ├── release_repack/                   # Final build output (patched & signed APK + latest.json + deduplicated data_*.zip packs)
 ├── save_editor_web/                  # Local browser save editor (index.html + names.json localized name dictionary)
 ├── source/
-│   ├── apk/                          # Official APK to patch (e.g., exvius-offline-v0.1.90-beta.apk)
+│   ├── apk/                          # Official APK to patch (e.g., exvius-offline-v0.1.92.apk)
 │   ├── archive/                      # Extracted GL localization assets from FFBE_GL.zip (auto-extracted, defaults to zh)
 │   ├── offline/                      # Clean base extracted from release/ (native / static reference baseline)
 │   └── FFBE_GL.zip                   # Archived GL multi-language CDN package (repacked to .zip from the Internet Archive .rar)
@@ -35,6 +35,8 @@ FFBE_localization/
     ├── README.md                     # Detailed script parameters & maintenance guide (Chinese)
     ├── README.en.md                  # Detailed script parameters & maintenance guide (English)
     ├── build_all.ps1                 # Unified PowerShell interactive menu / CLI entry point
+    ├── custom_banners/               # 4 supplementary Chinese exchange shop banner PNGs
+    ├── zh_patch_dict.json            # Incremental translation dictionary for entries missing from the archive (9,022 entries)
     ├── ffbe_zh.keystore              # Fixed APK signing keystore (ensures upgrade installs keep save data)
     ├── tools/                        # apktool.jar, uber-apk-signer.jar
     └── *.py                          # Per-stage Python build scripts
@@ -44,28 +46,29 @@ FFBE_localization/
 
 ## Key Features (Current State)
 
-1. **Pure Offline APK Patching ([patch_apk.py](scripts/patch_apk.py))**
+1. **Pure Offline & Native UI APK Patching ([patch_apk.py](scripts/patch_apk.py))**
    - Injects `MANAGE_EXTERNAL_STORAGE` into `AndroidManifest.xml` and prompts for all-files access on startup (`DataDownloadActivity`) for Android 11+ compatibility.
    - Redirects `DataUpdates` storage reads/writes to `/sdcard/Download/updates`.
    - **Fully offline**: removes hardcoded GitHub URL prefix validation in `DataUpdates.validate`, disables online checks (`DataUpdates.online` returns `false`) and `raw.githubusercontent.com` fallbacks, and prevents automatic deletion of local `latest.json` and `data_*.zip` files.
    - **Instant startup apply**: `DataUpdates.prepareStartup` applies local updates immediately when a newer `revision` is detected without requiring a second restart.
+   - **Native Android & C++ UI Localization**: Translates `DataUpdates` / `DataPack` / `DataDownloadActivity` download messages and `SaveSlots` / `SaveTransferActivity` / `SaveRestartActivity` save manager screens (168 Smali strings), plus patches `libgame.so` `.rodata` dropdowns/headers/bundle titles (46 slots) and 5 embedded C++ monster/ability/skill tables (33,520 entries) directly from `work/text_decoded/*.ndjson`.
 
 2. **High-Coverage Localization Injection ([make_zh_patch.py](scripts/make_zh_patch.py), [patch_event_cpk.py](scripts/patch_event_cpk.py), [sync_sd_cpk.py](scripts/sync_sd_cpk.py))**
    - Automatically parses the encrypted table manifest from `lib/arm64-v8a/libgame.so` inside the APK (cached as `manifest_cache.json`).
-   - Promotes the target language column to the primary display slot in system text tables, with same-key fallback from older archive versions and unique English-to-target fallback within the same table (fixing untranslated monsters/entries).
-   - Replaces `en/sd` UI images, `cpk_extract/en` pre-extracted textures, and story/town dialogue CPKs across all `common_lang` (`sd` & `hd`) directories.
+   - Promotes the target language column to the primary display slot in system text tables, with older-version key fallback, unique/majority English fallback, JSON battle-script block localization, and incremental `zh_patch_dict.json` (9,022 entries) fallback.
+   - Replaces `en/sd` UI images (including cross-directory `gacha/main <-> sub` dimension-matched fallback), `cpk_extract/en` pre-extracted textures, `static/gacha_community/art` banners, 4 supplementary exchange banners in `Ver328_banner1.cpk`, and story/town dialogue CPKs across all `common_lang` (`sd` & `hd`) directories.
 
 3. **Extra Localization & Configurable Gameplay Multipliers ([patch_extras.py](scripts/patch_extras.py))**
-   - Patches `0ThfQQWd.csv` and `resources_pretutorial.cpk` inside `static/client/game-assets.apk`.
+   - Patches `0ThfQQWd.csv`, `resources_pretutorial.cpk`, and built-in `banner_art` textures inside `static/client/game-assets.apk`.
    - Localizes 54 Equipment Enhancement HTML guides and reward pages under `native/exvius/equipment-enhancement/*.html`.
-   - Translates bundle names, monster names (`F_TEXT_MONSTER_NAME`), and enemy skill names (`F_MONSTER_SKILL_MST`).
+   - Translates bundle names, enemy skill names (`F_MONSTER_SKILL_MST`), and built-in monster names (`F_TEXT_MONSTER_NAME` into `battle_names.json`, `F_MONSTER_MST.tsv`, `F_MONSTER_PARTS_MST.tsv`, and encounter JSONs).
    - Supports configurable multipliers (**both `build_all.ps1` and `patch_extras.py` default to `10x`; pass `1` for vanilla rates**):
      - Battle drop rate multiplier (capped at `100%`)
      - Battle drop quantity (stackable items/fragments) and Gil / Unit EXP / Rank EXP multipliers
      - Mission challenge Lapis multiplier (patches both client and server-side data sources so actual rewards match UI display)
 
 4. **Clean Deduplicated Repackaging ([repack_all_clean.py](scripts/repack_all_clean.py))**
-   - Step `8` in `build_all.ps1` merges official packs with `work/` overrides, deduplicates entries, and outputs new `data_*.zip` chunks (1.8 GB unpacked limit, multiprocess) along with `latest.json`.
+   - Step `8` in `build_all.ps1` merges official packs with `work/` overrides, evicts stale `static/prepared_tables/Ver*` caches for modified tables, deduplicates entries, and outputs new `data_*.zip` chunks (1.8 GB unpacked limit, multiprocess) along with `latest.json`.
 
 5. **Web Save Editor Dictionary Sync ([export_names_json.py](scripts/export_names_json.py))**
    - Exports unit, equipment, materia, and item names from localized tables to [save_editor_web/names.json](save_editor_web/names.json) for use with [save_editor_web/index.html](save_editor_web/index.html).
@@ -84,14 +87,14 @@ FFBE_localization/
 
 ### 0. Prepare Base Assets (`latest.json` and `FFBE_GL.zip`)
 
-#### (1) Obtain the Official Offline Manifest (`release/latest.json`)
+#### (1) Obtain or Auto-Fetch the Official Manifest (`release/latest.json`)
 
-Download the latest `latest.json` from either official `exvius-offline` repository and place it at **`release/latest.json`**:
+When running Step `1` (or full build `0`), [sync_release.py](scripts/sync_release.py) automatically fetches the latest `latest.json` from GitHub (defaults to `-Channel official`; pass `-Channel beta` for the beta repo, or `-NoFetchLatest` to use a local `release/latest.json` without network fetch):
 - Stable: [Elvlin/exvius-offline](https://github.com/Elvlin/exvius-offline)
 - Beta: [Elvlin/exvius-offline-beta](https://github.com/Elvlin/exvius-offline-beta)
 
 > [!NOTE]
-> You do not need to manually download the individual `.zip` data packs or the base APK. Once `release/latest.json` is in place, running the full build (or Step `1` via [sync_release.py](scripts/sync_release.py)) will automatically verify, download (multi-threaded with resume support) all missing `.zip` packs into `release/` and the matching APK into `source/apk/`, and clean up obsolete packs.
+> You do not need to manually download the individual `.zip` data packs or the base APK. [sync_release.py](scripts/sync_release.py) automatically verifies and downloads (multi-threaded with resume support) all missing `.zip` packs into `release/` and the matching APK into `source/apk/`, and cleans up obsolete packs.
 
 #### (2) Prepare the Archived GL Assets (`source/FFBE_GL.zip`)
 

@@ -8,12 +8,14 @@
 3. 同步输出可直接修改和打包的 .ndjson 解码表至 work/text_decoded。
 """
 import argparse
+from collections import Counter
 import json
 import re
 import shutil
 import struct
 import zipfile
 from pathlib import Path
+
 
 from ffbe_utils import (
     aes_ecb_encrypt,
@@ -189,7 +191,36 @@ def normalize_zh_plains(plains: list[str]) -> tuple[list[str], bool]:
     return new_plains, file_swapped
 
 
-def _inject_json_battle_script_blocks(en_blocks: list[str], raw_zh_plains: list[str]) -> tuple[list[str], int]:
+def _load_patch_dict(dict_path: Path | None = None) -> dict[str, str]:
+    """加载持久化本地增量词典 scripts/zh_patch_dict.json（英文原文 -> 中文译文）。"""
+    path = dict_path or (Path(__file__).resolve().parent / "zh_patch_dict.json")
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        cleaned: dict[str, str] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            ks, vs = k.strip(), v.strip()
+            if not ks or not vs:
+                continue
+            if vs == ks and not _has_cjk_in_line(vs):
+                continue
+            cleaned[ks] = vs
+        return cleaned
+    except Exception as exc:
+        print(f"[警告] 读取 zh_patch_dict.json 失败，已忽略: {exc}")
+        return {}
+
+
+def _inject_json_battle_script_blocks(
+    en_blocks: list[str],
+    raw_zh_plains: list[str],
+    patch_dict: dict[str, str] | None = None,
+) -> tuple[list[str], int]:
     """针对 JSON 行格式战斗脚本表（如 Ver127_dhR7sSxt.dat）按行签名与英文原文精准注入繁中。"""
     from collections import defaultdict
 
@@ -255,6 +286,8 @@ def _inject_json_battle_script_blocks(en_blocks: list[str], raw_zh_plains: list[
             if cand is not None and cand.strip() and cand != en_seg:
                 if _has_cjk_in_line(cand) or not kana_letter_re.search(cand):
                     zh_s = cand
+            elif patch_dict and en_seg.strip() in patch_dict:
+                zh_s = patch_dict[en_seg.strip()]
 
             if zh_s is not None:
                 repeat_cnt = max(2, len(en_parts))
@@ -269,11 +302,44 @@ def _inject_json_battle_script_blocks(en_blocks: list[str], raw_zh_plains: list[
     return out_blocks, injected
 
 
-def _inject_blocks(en_blocks: list[str], zh_plains: list[str], raw_zh_plains: list[str] | None = None) -> tuple[list[str], int]:
+_SYNC_BOTH_COLS_TABLES = {
+    "F_TEXT_MONSTER_NAME",
+    "F_TEXT_MONSTER_DICTIONARY_NAME",
+    "F_TEXT_MONSTER_PART_DIC_NAME",
+    "F_TEXT_MONSTER_PARTS_BREAK_DES",
+    "F_TEXT_COLOSSEUM_MONSTER_GROUP_NAME",
+    "F_TEXT_MONSTER_DIC_EXPLAIN_SHORT",
+    "F_TEXT_MONSTER_DIC_EXPLAIN_LONG",
+    "F_TEXT_TEXT_EN",
+}
+
+_MAJORITY_FALLBACK_TABLES = {
+    "F_TEXT_MONSTER_NAME",
+    "F_TEXT_MONSTER_DICTIONARY_NAME",
+    "F_TEXT_MONSTER_PART_DIC_NAME",
+    "F_TEXT_COLOSSEUM_MONSTER_GROUP_NAME",
+}
+
+_TEST_MONSTER_KEY_RE = re.compile(r"_500\d{6}")
+_TEST_MONSTER_VAL_RE = re.compile(r"測試|测试|怪物[A-Za-z]|吹飛魔物|逃跑魔物|障礙石碑")
+
+
+def _inject_blocks(
+    en_blocks: list[str],
+    zh_plains: list[str],
+    raw_zh_plains: list[str] | None = None,
+    sync_both_cols: bool = False,
+    allow_majority_fallback: bool = False,
+    patch_dict: dict[str, str] | None = None,
+) -> tuple[list[str], int]:
     """统一注入逻辑（兼容单块明文/ECB 与多块 CBC 解密块）：以 en 原文为底，按 KEY + 英文原文兜底注入繁中文本。"""
     sample_lines = [ln for blk in en_blocks for ln in blk.splitlines()[:20] if ln.strip()][:20]
     if any(ln.lstrip().startswith("{") for ln in sample_lines):
-        return _inject_json_battle_script_blocks(en_blocks, raw_zh_plains if raw_zh_plains is not None else zh_plains)
+        return _inject_json_battle_script_blocks(
+            en_blocks,
+            raw_zh_plains if raw_zh_plains is not None else zh_plains,
+            patch_dict=patch_dict,
+        )
 
     zh_kv: dict[str, str] = {}
     for block in zh_plains:
@@ -287,11 +353,13 @@ def _inject_blocks(en_blocks: list[str], zh_plains: list[str], raw_zh_plains: li
                     if parts[0] not in zh_kv or _has_cjk_in_line(parts[1]):
                         zh_kv[parts[0]] = parts[1]
 
-    # 从原始 zh 语料 (KEY^EN^ZH) 构建同表英文兜底映射：
-    # 1) 剥离尾缀字母 (如 MST_MONSTER_NAME_101001000A -> 101001000) 且英文一致时复用繁中
-    # 2) 同表唯一英文->繁中映射（如不同 ID 的同名怪兽/能力/关卡，保证不误翻多义词）
+    # 从原始 zh 语料 (KEY^EN^ZH) 构建去重后的同表英文兜底映射：
+    # 1) 每个 key 仅取首个有效英文->中文映射，避免多版本语料重复累加干扰统计
+    # 2) 过滤 500xxxxxx 等测试占位怪；唯一候选全表通用，多候选仅对实体名称表按众数回填
     zh_en_by_k: dict[str, str] = {}
-    en_cands: dict[str, set[str]] = {}
+    seen_pair_keys: set[str] = set()
+    clean_cands: dict[str, Counter] = {}
+    all_cands: dict[str, Counter] = {}
     for block in (raw_zh_plains or ()):
         for line in block.splitlines():
             s = line.strip()
@@ -299,10 +367,22 @@ def _inject_blocks(en_blocks: list[str], zh_plains: list[str], raw_zh_plains: li
                 continue
             p = line.split("^")
             if len(p) >= 3 and p[0] and p[1].strip() and p[2].strip() and _has_cjk_in_line(p[2]):
-                en_s, zh_s = p[1].strip(), p[2]
-                zh_en_by_k.setdefault(p[0], en_s)
-                en_cands.setdefault(en_s, set()).add(zh_s)
-    en_unique = {e: next(iter(zs)) for e, zs in en_cands.items() if len(zs) == 1}
+                k_raw, en_s, zh_s = p[0], p[1].strip(), p[2].strip()
+                if _has_cjk_in_line(en_s) or k_raw in seen_pair_keys:
+                    continue
+                seen_pair_keys.add(k_raw)
+                zh_en_by_k[k_raw] = en_s
+                all_cands.setdefault(en_s, Counter())[zh_s] += 1
+                if not (_TEST_MONSTER_KEY_RE.search(k_raw) or _TEST_MONSTER_VAL_RE.search(zh_s)):
+                    clean_cands.setdefault(en_s, Counter())[zh_s] += 1
+
+    en_fallback: dict[str, str] = {}
+    for en_s, all_cnt in all_cands.items():
+        cnt = clean_cands.get(en_s) or all_cnt
+        if len(cnt) == 1:
+            en_fallback[en_s] = next(iter(cnt))
+        elif allow_majority_fallback and cnt:
+            en_fallback[en_s] = cnt.most_common(1)[0][0]
 
     injected = 0
     out_blocks: list[str] = []
@@ -325,14 +405,24 @@ def _inject_blocks(en_blocks: list[str], zh_plains: list[str], raw_zh_plains: li
                         base_k = re.sub(r"[A-Z]+$", "", k)
                         if base_k != k and base_k in zh_kv and zh_en_by_k.get(base_k) == en_s:
                             zh_hit = zh_kv[base_k]
-                        elif en_s in en_unique:
-                            zh_hit = en_unique[en_s]
+                        elif en_s in en_fallback:
+                            zh_hit = en_fallback[en_s]
+                        elif patch_dict and en_s in patch_dict:
+                            zh_hit = patch_dict[en_s]
                     if zh_hit is not None:
-                        parts[1] = zh_hit
+                        val = zh_hit
+                        if sync_both_cols and len(parts) >= 3:
+                            parts[1:] = [val] * (len(parts) - 1)
+                        else:
+                            parts[1] = val
                         out_lines.append("^".join(parts))
                         injected += 1
                     else:
-                        out_lines.append(line)
+                        if sync_both_cols and len(parts) >= 3 and _has_cjk_in_line(parts[1]):
+                            parts[1:] = [parts[1]] * (len(parts) - 1)
+                            out_lines.append("^".join(parts))
+                        else:
+                            out_lines.append(line)
                 else:
                     out_lines.append(line)
             else:
@@ -411,6 +501,9 @@ def main():
 
     # ── 优化：优先读取 APK 同目录缓存清单，即使清空 work 也能命中缓存 ─────────────
     manifest = load_manifest_cached(apk_path, apk_path.parent)
+    patch_dict = _load_patch_dict()
+    if patch_dict:
+        print(f"[增量词典] 已加载 zh_patch_dict.json（有效词条 {len(patch_dict):,} 条）")
 
     en_map     = get_latest_files(Path(args.en))
     zh_all_map = load_all_zh_by_token(Path(args.zh))
@@ -470,7 +563,17 @@ def main():
         if fallback_lines:
             merged_zh_plains.append("\n".join(fallback_lines))
 
-        out_blocks, cnt = _inject_blocks(en_blocks, merged_zh_plains, raw_zh_plains=raw_zh_all)
+        table_name = entry.get("table", "") if entry else ""
+        sync_both = table_name in _SYNC_BOTH_COLS_TABLES
+        allow_maj = table_name in _MAJORITY_FALLBACK_TABLES
+        out_blocks, cnt = _inject_blocks(
+            en_blocks,
+            merged_zh_plains,
+            raw_zh_plains=raw_zh_all,
+            sync_both_cols=sync_both,
+            allow_majority_fallback=allow_maj,
+            patch_dict=patch_dict,
+        )
         if cnt <= 0:
             continue
 

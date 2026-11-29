@@ -8,7 +8,9 @@
 3. 使用固定签名密钥库（默认 scripts/ffbe_zh.keystore，支持 FFBE_KS_PASS 环境变量）重打包签名。
 """
 import argparse
+import json
 import os
+import struct
 import re
 import shutil
 import subprocess
@@ -515,7 +517,7 @@ def patch_data_updates(smali_path: Path) -> None:
             lambda body: _patch_method_throw_offline(
                 body,
                 "DataUpdates.downloadApp",
-                "Offline mode: online APK update is disabled.",
+                _to_smali_str("目前為純離線版，已關閉線上更新。"),
             ),
         )
     if re.search(r"^\.method\b[^\n]*\bresumableDownload\(", text, flags=re.MULTILINE):
@@ -524,12 +526,15 @@ def patch_data_updates(smali_path: Path) -> None:
             lambda body: _patch_method_throw_offline(
                 body,
                 "DataUpdates.resumableDownload",
-                "Offline mode: local pack zip missing or size mismatch in /sdcard/Download/updates.",
+                _to_smali_str("找不到離線資源分包或檔案不完整：請核對 /sdcard/Download/updates/ 中的分包檔案。"),
             ),
         )
     if re.search(r"^\.method\b[^\n]*\bprepareStartup\(", text, flags=re.MULTILINE):
         text = replace_method(text, "prepareStartup", _patch_prepare_startup_immediate_local)
 
+    text, du_cnt = _replace_smali_const_strings(text, _DATA_UI_STRINGS_ZH, "DataUpdates.smali")
+    if du_cnt:
+        print(f"[完成] DataUpdates.smali 已漢化潤色 {du_cnt} 處提示文本")
     smali_path.write_text(text, encoding="utf-8")
 
 
@@ -569,11 +574,572 @@ def patch_data_download_activity(smali_path: Path) -> None:
         text = text.rstrip() + "\n\n" + CHECK_ALL_FILES_METHOD + "\n"
         print("[完成] DataDownloadActivity 已添加 checkAllFilesPermission 方法")
 
+    text, dl_cnt = _replace_smali_const_strings(text, _DATA_UI_STRINGS_ZH, "DataDownloadActivity.smali")
+    if dl_cnt:
+        print(f"[完成] DataDownloadActivity.smali 已漢化潤色 {dl_cnt} 處介面與報錯文案")
     smali_path.write_text(text, encoding="utf-8")
 
 
-def patch_decompiled_dir(decompiled_dir: Path) -> None:
-    """对 apktool 解包目录依次执行 Manifest、DataUpdates 与 DataDownloadActivity 修补。"""
+def _to_smali_str(text: str) -> str:
+    """將文本安全轉義爲 Smali const-string 字面量（非 ASCII 使用 \\uXXXX）。"""
+    out = []
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            continue
+        elif ord(ch) < 0x20 or ord(ch) > 0x7E:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+_DATA_UI_STRINGS_ZH: dict[str, str] = {
+    # DataDownloadActivity
+    "Preparing the complete game data download.\nAfter setup, you can play offline.":
+        "正在初始化离线游戏资源，\n导入完成后即可随时离线游玩。",
+    "Retry": "重试",
+    "Play offline": "离线进入",
+    "Checking for game data...": "正在校验本地游戏资源...",
+    "Checking for updates...": "正在检查本地资源更新...",
+    "The game assets could not be opened. Connect to the internet and tap Retry to repair them.":
+        "未能读取到本地游戏资源。\n请确认已将完整资源包放入 /sdcard/Download/updates/ 并授予存储权限后点击「重试」。",
+    "Android could not open the app installer. Please retry.": "无法调起系统安装程序，请点击重试。",
+    "App update ready. Install it, then reopen Exvius.": "更新包已就绪，请先完成安装后再重新打开游戏。",
+    "Install app update": "安装更新",
+    "Fully close Exvius and reopen it to finish installing game data.":
+        "资源已准备就绪，请彻底关闭并重启游戏以完成载入。",
+    # DataUpdates
+    "Offline mode: /sdcard/Download/updates/latest.json is missing or invalid.":
+        "未找到离线资源清单：请确认手机目录 /sdcard/Download/updates/ 下存在有效的 latest.json。",
+    "Offline mode: local pack zip missing or size mismatch in /sdcard/Download/updates.":
+        "找不到离线资源分包或文件不完整：请核对 /sdcard/Download/updates/ 中的分包文件。",
+    "Offline mode: online APK update is disabled.":
+        "当前为纯离线版，已关闭在线更新。",
+    "Installing game data (": "正在解压安装资源 (",
+    "Checking downloaded game data...": "正在校验资源包完整性...",
+    "Download cancelled": "已取消当前操作",
+    "Download storage is unavailable": "无法访问本地存储，请检查存储权限是否开启。",
+    "Connect to the internet to finish the game data installation.":
+        "未检测到完整本地资源，请确认分包已全部放入 /sdcard/Download/updates/。",
+    "A game data pack could not be installed. Please retry.":
+        "资源分包解压失败，请检查分包是否完整后重试。",
+    "Invalid resource registry key": "资源索引信息异常",
+    "Cannot finish the game data installation. Please retry.": "资源安装收尾失败，请点击重试。",
+    "Cannot save game resource versions": "无法保存资源版本记录",
+    "The downloaded game data is incomplete": "本地游戏资源不完整",
+    "The downloaded game data is incomplete. Please retry.": "游戏资源不完整，请补全分包后点击重试。",
+    "Update unavailable: ": "暂无可用更新: ",
+    "Game data could not be downloaded. Please retry.": "未能获取游戏资源，请检查文件后重试。",
+    "Game data verification failed. Please retry.": "资源校验未通过，分包可能已损坏，请重新拷贝后重试。",
+    "Downloaded file has the wrong size. Please retry.": "资源包大小与清单不符，请确认拷贝完整后重试。",
+    "Cannot create update folder": "无法创建更新目录",
+    "Cannot save update information": "无法写入更新信息",
+    "Cannot remove the app update. Please retry.": "无法清理旧安装包缓存，请重试。",
+    "The app update file is missing. Please retry.": "找不到更新安装包文件，请重试。",
+    "The app update is no longer available. Please retry.": "更新安装包已失效，请重试。",
+    "Cannot clear the finished update. Please retry.": "无法清除已完成的更新缓存，请重试。",
+    "A newer Exvius app is required for this update.": "当前客户端版本过低，请先更新游戏 APK。",
+    "Fully close Exvius and reopen it to install the update.": "资源更新已就绪，请彻底关闭游戏并重新打开以生效。",
+    "Update information is too large": "更新清单文件体积异常",
+    "The game data connection closed early": "资源读取意外中断",
+    "Game data server returned HTTP ": "资源请求返回异常状态码 HTTP ",
+    "measuring speed": "正在测速",
+    "Invalid app update information": "更新包信息格式无效",
+    "Invalid data pack information": "分包信息格式无效",
+    "Invalid data pack list": "分包列表格式无效",
+    "Unsupported update information": "不支持的更新清单格式",
+    "Downloading game data\nPack ": "正在导入游戏资源\n第 ",
+    " of ": " / ",
+    "Startup update check skipped: ": "跳过启动更新检查: ",
+    # DataPack
+    "Unsupported game data path": "不支持的资源文件路径",
+    "Data pack path escapes game storage": "资源包内存在越界路径，已拦截",
+    "Unsupported data pack entry": "资源包内包含不支持的条目类型",
+    "Invalid data pack path": "资源包内文件路径无效",
+    "Invalid data pack directory": "资源包目录路径无效",
+    "Cannot create game folder": "无法创建游戏资源目录，请检查存储空间与权限",
+    "Invalid expanded file size": "解压文件体积异常",
+    "Cannot finish installing game file": "写入游戏资源文件失败，请检查剩余空间",
+    "Incomplete game file": "解压出的资源文件不完整",
+    "Data pack size does not match": "分包大小校验失败",
+    "Data pack has too many entries": "分包内文件数量超出限制",
+}
+
+_SAVE_UI_STRINGS_ZH: dict[str, str] = {
+    # SaveSlots & SaveTransferActivity 主界面菜單/按鈕/稱號
+    "Manage saves": "存档管理",
+    "Save management": "存档管理",
+    "Save transfer": "存档导入/导出",
+    "New save": "新建存档",
+    "Export save": "导出存档",
+    "Import save": "导入存档",
+    "Rename save": "重命名存档",
+    "Delete save": "删除存档",
+    "Slot ": "存档位 ",
+    "Import ": "待导入存档：",
+    "New profile: ": "新建并导入：",
+    "Replace ": "确定覆盖 ",
+    "Delete ": "确定删除 ",
+    " with ": "，替换为 ",
+    "? A recovery copy will be kept.": " 吗？系统将自动保留原存档的备份。",
+    "Permanently delete ": "确定要永久删除 ",
+    " and its client data?": " 及其关联的本地游戏数据吗？删除后将无法恢复。",
+    "Save exported": "存档导出成功",
+    "Exported to Download/Exvius Saves/": "已导出至手机目录：Download/Exvius Saves/",
+    "Renamed to ": "已更名为 ",
+    "Save renamed": "重命名成功",
+    # SaveSlots 校驗與錯誤提示
+    "Enter a profile name": "请输入存档名称",
+    "Use up to 14 characters": "存档名称最多支持 14 个字符",
+    "Save entry is too large": "存档名称长度超出限制",
+    "The loaded profile cannot be deleted": "无法删除当前正在使用的存档，请先切换至其他存档。",
+    "Deletion was not confirmed": "未确认删除操作，已取消。",
+    "Save management is already pending": "存档操作正在进行中，请稍候。",
+    "Save selection was not initialized": "存档管理器尚未初始化",
+    "Game activity is unavailable": "无法获取当前游戏界面",
+    "Unable to create save directory": "无法创建存档目录，请检查存储权限",
+    "Unable to delete profile file": "删除存档文件失败",
+    "Unable to flush save preferences": "保存本地配置失败",
+    "Unable to open save catalogue. Existing save files are preserved.": "读取存档列表失败，原有存档文件已完好保留。",
+    "Unable to identify game process": "无法识别当前游戏进程",
+    "Unable to restart game": "未能自动重启游戏，请手动重开应用",
+    "Unable to prepare save switch": "准备切换存档失败",
+    "Unexpected file in profile folder; files preserved": "存档目录存在异常文件，为保安全已原样保留。",
+    "Unable to reach game thread": "无法同步游戏主线程状态",
+    "Profile is unavailable": "所选存档不存在或当前不可用。",
+    "Unable to create save slot": "新建存档位失败",
+    "Save slot is unavailable": "当前存档位不可用",
+    "Invalid slot label": "存档名称格式无效",
+    "Invalid slot identifier": "存档位编号无效",
+    "Missing selected slot": "未选择任何存档位",
+    "Invalid slot count": "存档位数量上限异常",
+    "Unknown save catalogue": "无法识别的存档索引数据",
+    # SaveTransferActivity 導入導出與校驗提示
+    "Unrecognized campaign version": "存档版本号无法识别，可能来自不兼容的游戏版本。",
+    "Missing campaign": "压缩包内缺少核心存档文件 (campaign.json)。",
+    "Campaign is not readable by the native engine": "核心存档格式异常，无法被游戏引擎读取。",
+    "Unknown save action": "不支持的存档操作类型",
+    "Return to the game and reopen save transfer": "请返回游戏后重新打开存档管理界面。",
+    "Save integrity check failed": "存档完整性校验未通过，文件可能已损坏或被修改。",
+    "Unrecognized save archive": "无法识别的存档压缩包格式。",
+    "Damaged ZIP entry": "存档压缩包条目已损坏",
+    "Invalid ZIP entry length": "存档压缩包条目大小异常",
+    "Unsupported or duplicate ZIP entry": "存档压缩包内存在重复或不支持的文件",
+    "Unexpected optional store": "存档内包含未知附加配置",
+    "Invalid save payload": "存档内容格式无效",
+    "An import is already pending": "已有待处理的导入操作，请先完成或重启游戏。",
+    "Destination was not confirmed": "未确认导入目标存档位",
+    "Invalid import destination": "无效的导入目标存档位",
+    "Unable to prepare export. Your save has not changed.": "准备导出失败，当前存档未作任何修改。",
+    "Unable to prepare import. Your save has not changed. ": "准备导入失败，当前存档未作任何修改：",
+    "Unable to finish save management. Your save has not changed. ": "未能完成存档管理操作，当前存档未受影响：",
+    "Unable to write export. Your save has not changed.": "写入导出文件失败，当前存档未作任何修改。",
+    "Unable to remove export staging": "清理导出临时文件失败",
+    "Unable to create export folder": "无法创建导出文件夹，请检查存储权限",
+    "Download access is unavailable": "无法访问手机 Download 目录，请检查存储权限",
+    "Unable to create export": "创建导出压缩包失败",
+    "Unable to publish export": "写入导出目录失败",
+    "Unable to read the exported filename": "无法读取导出文件名",
+    "Output document is unavailable": "无法访问输出文件",
+    "Unable to open import picker": "无法打开系统文件选择器",
+    "Unable to open import": "无法读取所选存档文件",
+    "Unable to transfer save: ": "存档传输失败：",
+    "Unable to create import staging": "无法创建导入临时目录",
+    "Unable to finish import recovery": "导入失败后的备份恢复未能完成",
+    "Incomplete staged save": "待导入的暂存存档不完整",
+    "Recovery destination is outside game data": "备份恢复路径异常，已拦截",
+    "Unable to clear replaced store": "清理旧配置缓存失败",
+    "Unable to clear replaced preference backup": "清理旧配置备份失败",
+    "Unable to clear staged store": "清理暂存配置失败",
+    "Unable to clean import staging": "清理导入暂存区失败",
+    "Unable to inspect import staging": "检查导入暂存区失败",
+    "External preference entity": "配置文件包含外部实体引用，已拦截",
+    "Unsupported preference encoding": "不支持的配置文件编码格式",
+    "Invalid preference text": "配置文件文本格式异常",
+    "Invalid nested preference value": "配置文件嵌套值格式异常",
+    "Unknown preference type": "未知的配置项类型",
+    "Invalid preference set value": "配置集合项值无效",
+    "Invalid preference set": "配置集合格式无效",
+    "Invalid boolean preference": "布尔配置值无效",
+    "Invalid string preference": "文本配置值无效",
+    "Invalid preference key": "配置项键名无效",
+    "Invalid preference map": "配置表结构无效",
+    "Unsupported preference declaration": "不支持的配置文件头声明",
+    # SaveRestartActivity
+    "Unexpected game process": "游戏进程状态异常，请手动重开应用",
+    "The previous game process has not stopped": "原游戏进程尚未完全关闭，请稍候再试",
+    "The previous game process has not exited": "等待原游戏进程退出超时，请手动重启",
+    "Unable to inspect game process": "无法检查游戏进程状态",
+    "Invalid game process": "无效的游戏进程信息",
+}
+
+
+def _replace_smali_const_strings(text: str, mapping: dict[str, str], label: str) -> tuple[str, int]:
+    """按精确 Smali const-string 字面量映射执行原地 Unicode 转义替换，绝不误改内部键名。"""
+    escaped_map = {
+        _to_smali_str(k): _to_smali_str(v)
+        for k, v in mapping.items()
+    }
+    pat = re.compile(r'(const-string(?:/jumbo)? [vp]\d+, )"((?:\\.|[^"\\])*)"')
+    count = 0
+
+    def _sub(m: re.Match[str]) -> str:
+        nonlocal count
+        orig_lit = m.group(2)
+        if orig_lit in escaped_map:
+            count += 1
+            return f'{m.group(1)}"{escaped_map[orig_lit]}"'
+        # 兼容部分文件裏保留原始字面換行/未轉義字符的情況
+        if orig_lit in mapping:
+            count += 1
+            return f'{m.group(1)}"{_to_smali_str(mapping[orig_lit])}"'
+        return m.group(0)
+
+    updated = pat.sub(_sub, text)
+    return updated, count
+
+
+def patch_save_ui_smali(decompiled_dir: Path) -> None:
+    """全面汉化并润色 Android 存档管理界面（SaveSlots、SaveTransferActivity、SaveRestartActivity）。"""
+    total = 0
+    for rel in (
+        "com/exvius/local/SaveSlots.smali",
+        "com/exvius/local/SaveTransferActivity.smali",
+        "com/exvius/local/SaveRestartActivity.smali",
+    ):
+        try:
+            sm = find_smali_file(decompiled_dir, rel)
+        except FileNotFoundError:
+            continue
+        raw = sm.read_text(encoding="utf-8")
+        new_raw, cnt = _replace_smali_const_strings(raw, _SAVE_UI_STRINGS_ZH, sm.name)
+        if cnt:
+            sm.write_text(new_raw, encoding="utf-8")
+            total += cnt
+            print(f"[完成] {sm.name} 已润色汉化 {cnt} 处存档界面文案")
+        else:
+            print(f"[跳过] {sm.name} 存档界面文案已处理")
+    if total:
+        print(f"[汇总] 存档管理界面共完成 {total} 处地道中文替换")
+
+
+def patch_data_pack(smali_path: Path) -> None:
+    """汉化并润色 DataPack.smali 中的解压校验报错信息。"""
+    raw = smali_path.read_text(encoding="utf-8")
+    new_raw, cnt = _replace_smali_const_strings(raw, _DATA_UI_STRINGS_ZH, smali_path.name)
+    if cnt:
+        smali_path.write_text(new_raw, encoding="utf-8")
+        print(f"[完成] {smali_path.name} 已汉化润色 {cnt} 处解压校验文案")
+
+
+
+def _slot_alt_pat(orig_slot: bytes, zh_text: str) -> bytes:
+    """构造同时匹配原文槽位与已汉化 NUL 填充槽位的定长字节正则片段。"""
+    zh_bytes = zh_text.encode("utf-8")
+    if len(zh_bytes) >= len(orig_slot):
+        raise RuntimeError(f"汉化文案超出槽位上限: {zh_text!r} ({len(zh_bytes)} >= {len(orig_slot)})")
+    patched = zh_bytes + b"\x00" * (len(orig_slot) - len(zh_bytes))
+    return b"(?:" + re.escape(orig_slot) + b"|" + re.escape(patched) + b")"
+
+
+
+def _apply_rodata_dropdown_patches(data: bytearray) -> tuple[int, int]:
+    """基於 .rodata 連續表結構與唯一上下文自動定位並原地漢化客戶端原生篩選與禮包字符串。"""
+    applied = 0
+    skipped = 0
+
+    def _patch_slot_group(
+        group_name: str,
+        slots: tuple[tuple[str, bytes, str], ...],
+        expected_hits: int = 1,
+        prefix_pat: bytes = b"",
+        suffix_pat: bytes = b"",
+    ) -> None:
+        nonlocal applied, skipped
+        mid_pat = b"".join(
+            b"(?P<" + sname.encode("ascii") + b">" + _slot_alt_pat(orig, zh) + b")"
+            for sname, orig, zh in slots
+        )
+        matches = list(re.finditer(prefix_pat + mid_pat + suffix_pat, data, flags=re.DOTALL))
+        if len(matches) != expected_hits:
+            raise RuntimeError(
+                f"libgame.so .rodata 字符串組 {group_name} 匹配數異常: {len(matches)} (期望 {expected_hits})"
+            )
+        for m in matches:
+            for sname, orig, zh in slots:
+                zh_b = zh.encode("utf-8")
+                patched = zh_b + b"\x00" * (len(orig) - len(zh_b))
+                start, end = m.span(sname)
+                if bytes(data[start:end]) == patched:
+                    skipped += 1
+                else:
+                    data[start:end] = patched
+                    applied += 1
+
+    # 1. 次元夾縫 Filter 連續 8 槽（實時表 + 備用表共 2 處，連續 128 字節）
+    _patch_slot_group(
+        "vortex_filter",
+        (
+            ("vortex_all",       b"All Events\x00\x00\x00\x00\x00\x00",       "全部活动"),
+            ("vortex_permanent", b"Permanent\x00\x00\x00\x00\x00\x00\x00",    "常驻"),
+            ("vortex_s1",        b"Season 1\x00\x00\x00\x00\x00\x00\x00\x00", "第1季"),
+            ("vortex_s2",        b"Season 2\x00\x00\x00\x00\x00\x00\x00\x00", "第2季"),
+            ("vortex_s3",        b"Season 3\x00\x00\x00\x00\x00\x00\x00\x00", "第3季"),
+            ("vortex_s4",        b"Season 4\x00\x00\x00\x00\x00\x00\x00\x00", "第4季"),
+            ("vortex_collab",    b"Collab\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", "联动"),
+            ("vortex_other",     b"Other Events\x00\x00\x00\x00",             "其他活动"),
+        ),
+        expected_hits=2,
+    )
+
+    # 2. 交換商店 賽季下拉連續 8 槽（唯一 128 字節塊）
+    _patch_slot_group(
+        "shop_season",
+        (
+            ("season_all",       b"All Seasons\x00\x00\x00\x00\x00",          "全部赛季"),
+            ("season_permanent", b"Permanent\x00\x00\x00\x00\x00\x00\x00",    "常驻"),
+            ("season_s1",        b"Season 1\x00\x00\x00\x00\x00\x00\x00\x00", "第1季"),
+            ("season_s2",        b"Season 2\x00\x00\x00\x00\x00\x00\x00\x00", "第2季"),
+            ("season_s3",        b"Season 3\x00\x00\x00\x00\x00\x00\x00\x00", "第3季"),
+            ("season_s4",        b"Season 4\x00\x00\x00\x00\x00\x00\x00\x00", "第4季"),
+            ("season_collab",    b"Collab\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", "联动"),
+            ("season_other",     b"Other\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", "其他"),
+        ),
+    )
+
+    # 3. 交換商店 獎勵類型下拉連續 5 槽（唯一 80 字節塊）
+    _patch_slot_group(
+        "exchange_types",
+        (
+            ("ex_all",       b"All Exchanges\x00\x00\x00",                "全部交换"),
+            ("ex_units",     b"Units\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", "兵员"),
+            ("ex_fragments", b"Fragments\x00\x00\x00\x00\x00\x00\x00",    "碎片"),
+            ("ex_cards",     b"Vision Cards\x00\x00\x00\x00",             "幻兵卡"),
+            ("ex_equipment", b"Equipment\x00\x00\x00\x00\x00\x00\x00",    "装备"),
+        ),
+    )
+
+    # 4. 頂欄按鈕前綴（嚴格按上下文唯一錨定）
+    for gname, prefix, orig, zh, suffix in (
+        ("hdr_filter",  b"summon?\x00",                 b"Filter\x00",          "筛选",     b"url\x00"),
+        ("hdr_rewards", b"L_SUMMON_GROUP_UI_ERROR\x00", b"Rewards: \x00",       "奖励：",   b"outside\x00"),
+        ("hdr_season",  b"native ranking parser\x00",   b"Season: \x00",        "赛季: ",   b"Exchange Shop\x00"),
+        ("hdr_all",     b"Summon Limit Reached\x00",    b"All\x00",             "全",       b"header\x00"),
+        ("save_btn",    b"  \xe2\x96\xbc\x00",          b"Manage save\x00",     "多存档",   b"13GachaTopScene\x00"),
+        ("save_menu",   b"\x18",                        b"Manage saves\x00",    "存档管理", b"\x00" * 10 + b"\x14Bug Report\x00"),
+        ("save_win",    b"ui/window/windowR.png\x00",   b"Save management\x00", "存档管理", b"LOCAL_NATIVE_FILE_MISSING path=\x00"),
+        (
+            "save_new",
+            b"INFO_TITLE_LONG_NEW\x00",
+            b"New save\x00",
+            "新建",
+            (b',"season_header":{"enabled":true\x00', b',"store_id":%d\x00'),
+        ),
+    ):
+        suf_pat = (
+            b"(?:" + b"|".join(re.escape(s) for s in suffix) + b")"
+            if isinstance(suffix, tuple)
+            else re.escape(suffix)
+        )
+        _patch_slot_group(gname, ((gname, orig, zh),), prefix_pat=re.escape(prefix), suffix_pat=suf_pat)
+
+    # 6. 商店内置礼包名称表 + 独立结构体字面量
+    for gname, prefix, orig, zh, suffix in (
+        ("bundle_990000001",     b"990000001\x00",                  b"2,000 Friend Points\x00",               "2,000 友情点数", b"990000101\x00"),
+        ("bundle_990000001_row", b"\x00" * 24,                      b"2,000 Friend Points" + b"\x00" * 21,    "2,000 友情点数", b"0\x00\x00\x00"),
+        ("bundle_990000101",     b"990000101\x00",                  b"Early Bird Offer\x00",                  "早鸟特惠包",     b"990000102\x00"),
+        ("bundle_990000101_lit", b"missing_archive\x00equip\x00",   b"Early Bird Offer\x00",                  "早鸟特惠包",     b"reward_target_master\x00"),
+        ("bundle_990000102",     b"990000102\x00",                  b"Iron Chest of Abundance\x00",           "富裕精铁宝箱",   b"990000103\x00"),
+        ("bundle_990000103",     b"990000103\x00",                  b"Knight Training Package\x00",           "骑士训练礼包",   b"990000104\x00"),
+        ("bundle_990000104",     b"990000104\x00",                  b"Bundle of Enhancement\x00",             "强化礼包",       b"990000105\x00"),
+        ("bundle_990000105",     b"990000105\x00",                  b"Bundle of Riches\x00",                  "富豪礼包",       b"990000106\x00"),
+        ("bundle_990000106",     b"990000106\x00",                  b"Bundle of Replenishment\x00",           "体力恢复礼包",   b"990000107\x00"),
+    ):
+        _patch_slot_group(gname, ((gname, orig, zh),), prefix_pat=re.escape(prefix), suffix_pat=re.escape(suffix))
+
+    return applied, skipped
+
+
+def _load_ndjson_zh_map(ndjson_path: Path, prefixes: tuple[str, ...]) -> dict[str, str]:
+    """从 work/text_decoded/*.ndjson 读取指定前缀的 KEY->中文首列映射。"""
+    out: dict[str, str] = {}
+    if not ndjson_path.is_file():
+        return out
+    for ln in ndjson_path.read_text(encoding="utf-8").splitlines():
+        if not ln:
+            continue
+        obj = json.loads(ln)
+        k = obj.get("key", "")
+        vals = obj.get("v") or []
+        if not vals:
+            continue
+        for pfx in prefixes:
+            if k.startswith(pfx):
+                out[k[len(pfx) :]] = str(vals[0]).strip()
+                break
+    return out
+
+
+def _patch_single_embedded_table(
+    data: bytearray,
+    name: str,
+    first_key: bytes,
+    first_val_prefix: bytes,
+    extra_sig: bytes,
+    zh_dict: dict[str, str],
+) -> tuple[int, int]:
+    """按结构特征自定位并去重汉化 libgame.so 内嵌的 (string_pool, uint32_offsets) C++ 查表结构。"""
+    if not zh_dict:
+        return 0, 0
+
+    orig_sig = (
+        first_key + b"\x00" + first_val_prefix + (b"\x00" + extra_sig if extra_sig else b"")
+    )
+    zh_v0 = zh_dict.get(first_key.decode("utf-8", "ignore"))
+    hits = [m.start() for m in re.finditer(re.escape(orig_sig), data)]
+    if not hits:
+        if zh_v0:
+            patched_sig = first_key + b"\x00" + zh_v0.encode("utf-8") + b"\x00"
+            if data.find(patched_sig) >= 0:
+                return 0, 1
+        return 0, 0
+    if len(hits) != 1:
+        raise RuntimeError(f"libgame.so 内嵌词表 {name} 特征命中数异常: {len(hits)}")
+
+    pool_start = hits[0]
+    off1 = len(first_key) + 1
+    v0_end = data.index(0, pool_start + off1)
+    off2 = (v0_end - pool_start) + 1
+    idx_hdr = struct.pack("<3I", 0, off1, off2)
+
+    # 跳過首組後順掃可打印/UTF-8 串池以縮小搜索範圍，再精準對齊定位 offsets 數組起點
+    scan = pool_start
+    while scan < len(data):
+        nxt = data.find(b"\x00", scan)
+        if nxt < 0 or nxt - scan > 512:
+            break
+        if scan == nxt:
+            break
+        scan = nxt + 1
+    idx_start = data.find(idx_hdr, scan, min(len(data), scan + 64))
+    if idx_start < 0:
+        raise RuntimeError(f"libgame.so 内嵌词表 {name} 找不到紧邻的 uint32 偏移索引头")
+
+    pool_cap = idx_start - pool_start
+    pool_orig = bytes(data[pool_start:idx_start])
+
+    offs: list[int] = []
+    pos = idx_start
+    prev = -1
+    while pos + 4 <= len(data):
+        v = struct.unpack_from("<I", data, pos)[0]
+        if v >= pool_cap or (offs and v <= prev):
+            break
+        offs.append(v)
+        prev = v
+        pos += 4
+    if len(offs) % 2 == 1:
+        offs.pop()
+    if len(offs) < 4:
+        raise RuntimeError(f"libgame.so 内嵌词表 {name} 偏移项过少: {len(offs)}")
+
+    dedup: dict[bytes, int] = {}
+    chunks: list[bytes] = []
+    new_offs: list[int] = []
+    cur = 0
+    replaced = 0
+
+    for i in range(0, len(offs), 2):
+        ko, vo = offs[i], offs[i + 1]
+        kb = pool_orig[ko : pool_orig.index(0, ko)]
+        vb_orig = pool_orig[vo : pool_orig.index(0, vo)]
+        k_str = kb.decode("utf-8", "replace")
+        zh_val = zh_dict.get(k_str)
+        vb = zh_val.encode("utf-8") if zh_val else vb_orig
+        if vb != vb_orig:
+            replaced += 1
+        for item in (kb, vb):
+            off = dedup.get(item)
+            if off is None:
+                off = cur
+                dedup[item] = off
+                chunks.append(item + b"\x00")
+                cur += len(item) + 1
+            new_offs.append(off)
+
+    new_pool = b"".join(chunks)
+    if len(new_pool) > pool_cap:
+        raise RuntimeError(
+            f"libgame.so 内嵌词表 {name} 去重后仍超出原串池容量: {len(new_pool)} > {pool_cap}"
+        )
+
+    data[pool_start:idx_start] = new_pool + b"\x00" * (pool_cap - len(new_pool))
+    idx_end = idx_start + len(offs) * 4
+    data[idx_start:idx_end] = struct.pack(f"<{len(new_offs)}I", *new_offs)
+    return replaced, 0
+
+
+def _patch_embedded_cpp_text_tables(data: bytearray, work_dir: Path | None) -> tuple[int, int, int]:
+    """将 work/text_decoded/*.ndjson 中的简中怪物名/技能名同步写入 libgame.so 内嵌 C++ 词表。"""
+    wdir = work_dir or (ROOT_DIR / "work")
+    nd_dir = wdir / "text_decoded"
+    if not nd_dir.is_dir():
+        return 0, 0, 0
+
+    m_mon = _load_ndjson_zh_map(nd_dir / "F_TEXT_MONSTER_NAME.ndjson", ("MST_MONSTER_NAME_",))
+    m_msk = _load_ndjson_zh_map(nd_dir / "F_TEXT_MONSTER_SKILL_NAME.ndjson", ("MST_MONSTER_SKILL_NAME_",))
+    m_abn = _load_ndjson_zh_map(nd_dir / "F_TEXT_ABILITY_NAME.ndjson", ("MST_ABILITY_NAME_",))
+    m_abs = _load_ndjson_zh_map(
+        nd_dir / "F_TEXT_ABILITY_EXPLAIN_SHORT.ndjson",
+        ("MST_ABILITY_EXPLAIN_SHORT_", "MST_ABILITY_SHORTDESCRIPTION_"),
+    )
+
+    specs = (
+        ("monster_names", b"1000000700", b"Raegen", b"1000000700A\x00Raegen\x00", m_mon),
+        ("monster_names_alt", b"883010100", b"Dive Talon", b"883010100A\x00Dive Talon\x00", {**m_msk, **m_mon}),
+        ("ability_names_small", b"1005091", b"Violent Storm", b"1005130\x00", m_abn),
+        ("ability_explain_small", b"1005091", b"Magic water damage (100x, MAG)", b"", m_abs),
+        ("ability_names_large", b"110060", b"Banish", b"110070\x00Cura\x00", {**m_abn, **m_msk}),
+    )
+
+    total_replaced = patched_tables = skipped_tables = 0
+    for tname, fk, fv, es, zmap in specs:
+        rep, skp = _patch_single_embedded_table(data, tname, fk, fv, es, zmap)
+        if rep:
+            total_replaced += rep
+            patched_tables += 1
+        elif skp:
+            skipped_tables += 1
+    return total_replaced, patched_tables, skipped_tables
+
+
+
+def patch_libgame_so(so_path: Path, work_dir: Path | None = None) -> int:
+    """对 arm64 libgame.so 执行 .rodata 介面文案与 C++ 内嵌词表汉化。"""
+    if not so_path.is_file():
+        print(f"[跳过] 找不到 {so_path}")
+        return 0
+    data = bytearray(so_path.read_bytes())
+    str_applied, str_skipped = _apply_rodata_dropdown_patches(data)
+    emb_replaced, emb_tables, emb_skipped = _patch_embedded_cpp_text_tables(data, work_dir)
+    total_written = str_applied + emb_replaced
+    if total_written:
+        so_path.write_bytes(data)
+    print(
+        f"[完成] libgame.so 汉化补丁: 文案(+{str_applied}/已有{str_skipped}) | "
+        f"内嵌词表(+{emb_replaced}条/{emb_tables}张/已有{emb_skipped}张)"
+    )
+    return total_written
+
+
+def patch_decompiled_dir(decompiled_dir: Path, work_dir: Path | None = None) -> None:
+    """对 apktool 解包目录依次执行 Manifest、DataUpdates、DataDownloadActivity、存档界面 Smali 与 SO 汉化。"""
     manifest = decompiled_dir / "AndroidManifest.xml"
     if not manifest.is_file():
         raise FileNotFoundError(f"找不到 {manifest}")
@@ -583,9 +1149,19 @@ def patch_decompiled_dir(decompiled_dir: Path) -> None:
     print(f"[定位] {data_updates}")
     patch_data_updates(data_updates)
 
+    try:
+        data_pack = find_smali_file(decompiled_dir, "com/exvius/local/DataPack.smali")
+        patch_data_pack(data_pack)
+    except FileNotFoundError:
+        pass
+
     activity = find_smali_file(decompiled_dir, "com/exvius/local/DataDownloadActivity.smali")
     print(f"[定位] {activity}")
     patch_data_download_activity(activity)
+    patch_save_ui_smali(decompiled_dir)
+
+    so_path = decompiled_dir / "lib" / "arm64-v8a" / "libgame.so"
+    patch_libgame_so(so_path, work_dir=work_dir)
 
 
 def build_apktool_cmd(apktool_path: str) -> list[str]:
@@ -663,6 +1239,7 @@ def main() -> None:
         description="自动修补 FFBE 离线版 APK（MANAGE_EXTERNAL_STORAGE 权限 + 本地 /sdcard/Download/updates 重定向）"
     )
     ap.add_argument("--apk",           default="",                       help="输入官方 APK 路径（默认自动选用 source/apk 下最新 APK）")
+    ap.add_argument("--work",          default="",                       help="work 目录（用于向 libgame.so 同步内嵌繁中词表，默认 work/）")
     ap.add_argument("--out",           default="",                       help="输出修补后 APK 路径（默认 release_repack/<原名>-zh-patched.apk）")
     ap.add_argument("--decompiled-dir", default="",                      help="仅对已用 apktool d 解包好的目录执行 Smali/Manifest 修补（调试用）")
     ap.add_argument("--keep-temp",     action="store_true",              help="保留 apktool 临时解包目录以便排查")
@@ -681,8 +1258,10 @@ def main() -> None:
     if os.environ.get("FFBE_KS_PASS"):
         print("[密钥] 使用环境变量 FFBE_KS_PASS 中指定的密码")
 
+    work_text_dir = Path(args.work) if args.work else (ROOT_DIR / "work")
+
     if args.decompiled_dir:
-        patch_decompiled_dir(Path(args.decompiled_dir))
+        patch_decompiled_dir(Path(args.decompiled_dir), work_dir=work_text_dir)
         print("\n=== 已完成对解包目录的修补 ===")
         return
 
@@ -727,7 +1306,7 @@ def main() -> None:
         apktool_cmd  = build_apktool_cmd(apktool)
 
         run_cmd(apktool_cmd + ["d", "-f", "-p", str(fw_dir), str(apk_path), "-o", str(dec_dir)], "反编译 APK (apktool d)")
-        patch_decompiled_dir(dec_dir)
+        patch_decompiled_dir(dec_dir, work_dir=work_text_dir)
         run_cmd(apktool_cmd + ["b", "-p", str(fw_dir), str(dec_dir), "-o", str(unsigned_apk)],  "回编 APK (apktool b)")
         sign_apk(
             unsigned_apk  = unsigned_apk,

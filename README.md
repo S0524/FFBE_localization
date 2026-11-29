@@ -26,7 +26,7 @@ FFBE_localization/
 ├── release_repack/                   # 最终产物输出目录（含修补签名后的 APK + latest.json + 9 个去重分包）
 ├── save_editor_web/                  # 本地浏览器端存档修改器（index.html + names.json 本土化名称词典）
 ├── source/
-│   ├── apk/                          # 待修补的官方原版 APK（如 exvius-offline-v0.1.90-beta.apk）
+│   ├── apk/                          # 待修补的官方原版 APK（如 exvius-offline-v0.1.92.apk）
 │   ├── archive/                      # FFBE_GL.zip 解压后的本土化语料目录（由脚本自动解压，默认提取 zh）
 │   ├── offline/                      # 官方 release 提取出的纯净底包（native / static / work 对照基准）
 │   └── FFBE_GL.zip                   # 历史国际服多语言 CDN 档案（需将档案馆 .rar 解压后重打包为 .zip）
@@ -34,6 +34,8 @@ FFBE_localization/
 └── scripts/                          # 全部构建与修补脚本及工具
     ├── README.md                     # 详细脚本参数与维护指南
     ├── build_all.ps1                 # PowerShell 统一交互菜单 / 批处理入口
+    ├── custom_banners/               # 补齐交换商店缺失的 4 张中文横幅贴图
+    ├── zh_patch_dict.json            # 补充档案馆未收录英文词条的增量翻译词典（9,022 条）
     ├── ffbe_zh.keystore              # 固定 APK 签名密钥库（保证覆盖安装签名一致）
     ├── tools/                        # apktool.jar、uber-apk-signer.jar
     └── *.py                          # 各阶段 Python 构建脚本
@@ -43,28 +45,29 @@ FFBE_localization/
 
 ## 核心特性（当前状态）
 
-1. **纯离线 APK 修补（[patch_apk.py](scripts/patch_apk.py)）**
+1. **纯离线与原生界面 APK 修补（[patch_apk.py](scripts/patch_apk.py)）**
    - 注入 `MANAGE_EXTERNAL_STORAGE` 权限并在启动界面自动检查/引导授权，解决 Android 11+ 读取外置共享目录限制。
    - 将 `DataUpdates` 的更新读取路径重定向至 `/sdcard/Download/updates`。
    - **纯离线化**：移除在线 GitHub 地址前缀校验、禁用联网检查与在线回退拉取，且不再删除本地 `latest.json` 与 `data_*.zip` 分包。
    - **启动即装**：`DataUpdates.prepareStartup` 检测到新 `revision` 后当次启动直接解压更新，无需重启两遍。
+   - **原生界面与 C++ 词表汉化**：汉化 `DataUpdates` / `DataPack` / `DataDownloadActivity` 资源加载报错与 `SaveSlots` / `SaveTransferActivity` / `SaveRestartActivity` 多存档管理界面（168 处 Smali 文本）；同步对 `libgame.so` `.rodata` 的次元夹缝/交换商店筛选下拉框、顶栏与多存档前缀及内置礼包名（46 处）与 5 张 C++ 内嵌怪物/能力/技能词表（33,520 条）执行本地化注入。
 
 2. **高覆盖本土化注入与补全（[make_zh_patch.py](scripts/make_zh_patch.py)、[patch_event_cpk.py](scripts/patch_event_cpk.py)、[sync_sd_cpk.py](scripts/sync_sd_cpk.py)）**
    - 自动从 APK 的 `lib/arm64-v8a/libgame.so` 提取加密清单（同目录生成 `manifest_cache.json` 缓存加速二次解析）。
-   - 系统文本表自动将目标语言列移至首位，支持同 Key 低版本语料回退，以及基于相同英文原文的唯一译名回退（修复部分怪兽/条目未本土化问题）。
-   - 全量对齐替换 `en/sd` 界面图片、`cpk_extract/en` 解包图以及全目录 `common_lang`（SD/HD）剧情与城镇对话 CPK。
+   - 系统文本表自动将目标语言列移至首位，支持同 Key 低版本语料回退、基于英文原文的唯一/众数译名回退、JSON 格式战斗脚本块注入，以及基于 `zh_patch_dict.json`（9,022 条）的增量词条补全。
+   - 全量对齐替换 `en/sd` 界面图片（含 `gacha/main <-> sub` 同尺寸跨目录补图）、`cpk_extract/en` 解包图、`static/gacha_community/art` 社区卡池插画、`Ver328_banner1.cpk` 4 张交换商店补充横幅，以及全目录 `common_lang`（SD/HD）剧情与城镇对话 CPK。
 
 3. **额外本土化与游玩倍率调整（[patch_extras.py](scripts/patch_extras.py)）**
-   - 补全 `static/client/game-assets.apk` 内 `0ThfQQWd.csv` 与 `resources_pretutorial.cpk`。
+   - 补全 `static/client/game-assets.apk` 内 `0ThfQQWd.csv`、`resources_pretutorial.cpk` 及内置 `banner_art` 卡池图。
    - 本土化 `native/exvius/equipment-enhancement/*.html` 共 54 个武具装备强化说明及奖励网页。
-   - 补全礼包名称、怪兽名称（`F_TEXT_MONSTER_NAME`）与敌人技能名（`F_MONSTER_SKILL_MST`）。
+   - 补全官方礼包名称、敌人技能名（`F_MONSTER_SKILL_MST`）以及内置怪兽名称（`F_TEXT_MONSTER_NAME` 同步注入 `battle_names.json`、`F_MONSTER_MST.tsv`、`F_MONSTER_PARTS_MST.tsv` 与遭遇战 JSON）。
    - 支持自定义倍率（**`build_all.ps1` 与 `patch_extras.py` 默认均为 10 倍，原版填 `1`**）：
      - 战斗掉落概率倍率（上限 `100%`）
      - 战斗掉落数量与 Gil / 兵员 EXP / Rank EXP 倍率
      - 关卡挑战任务宝石（Lapis）倍率（同步覆盖游戏内双份数据源，确保实际入账与界面一致）
 
 4. **纯净去重全量打包（[repack_all_clean.py](scripts/repack_all_clean.py)）**
-   - `build_all.ps1` 的步骤 `8` 会将官方分包与 `work/` 本土化产物去重合并，并按 1.8 GB 解包上限多进程重构输出全新 `data_*.zip` 与 `latest.json`。
+   - `build_all.ps1` 的步骤 `8` 会将官方分包与 `work/` 本土化产物去重合并，自动失效被改写数据表的旧 `static/prepared_tables/Ver*` 缓存，并按 1.8 GB 解包上限多进程重构输出全新 `data_*.zip` 与 `latest.json`。
 
 5. **配套网页存档修改器词典（[export_names_json.py](scripts/export_names_json.py)）**
    - 从 `work/text_decoded` 同步兵员、装备、能力与道具本土化名称到 [save_editor_web/names.json](save_editor_web/names.json)，搭配 [save_editor_web/index.html](save_editor_web/index.html) 直接在本地浏览器编辑存档。
@@ -83,14 +86,14 @@ FFBE_localization/
 
 ### 0. 准备基础资源（`latest.json` 与 `FFBE_GL.zip`）
 
-#### (1) 获取官方离线版清单 `release/latest.json`
+#### (1) 获取或自动拉取官方清单 `release/latest.json`
 
-从官方离线版仓库下载最新的 `latest.json`（二选一，正式版或测试版均可）并放入 **`release/latest.json`**：
+执行步骤 `1`（或一键全量构建 `0`）时，[sync_release.py](scripts/sync_release.py) 默认自动从 GitHub 拉取最新 `latest.json`（默认 `-Channel official` 正式版；可通过 `-Channel beta` 切换测试版，或传 `-NoFetchLatest` 仅使用本地已放入的 `release/latest.json`）：
 - 正式版：[Elvlin/exvius-offline](https://github.com/Elvlin/exvius-offline)
 - 测试版：[Elvlin/exvius-offline-beta](https://github.com/Elvlin/exvius-offline-beta)
 
 > [!NOTE]
-> 无需手动逐个下载官方分包和 APK。放好 `release/latest.json` 后，后续执行一键构建（或单独执行步骤 `1`）时，[sync_release.py](scripts/sync_release.py) 会自动根据 `latest.json` 校验并多线程断点续传下载全部缺失的官方 `.zip` 分包到 `release/`、下载对应原版 APK 到 `source/apk/`，同时清理过期旧包。
+> 无需手动逐个下载官方分包和 APK。[sync_release.py](scripts/sync_release.py) 会自动根据 `latest.json` 校验并多线程断点续传下载全部缺失的官方 `.zip` 分包到 `release/`、下载对应原版 APK 到 `source/apk/`，同时清理过期旧包。
 
 #### (2) 准备历史国际服档案 `source/FFBE_GL.zip`
 

@@ -131,6 +131,160 @@ def _load_bundle_en_to_zh(work_texts_dir: Path) -> dict[str, str]:
 _STACKABLE_DROP_CATS = {"20", "28"}  # 20=道具/素材/活动币, 28=兵员碎片（可堆叠，不爆装备/兵员格）
 
 
+def _load_monster_name_zh_maps(
+    work_texts_dir: Path,
+    offline_texts_dir: Path | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """从 F_TEXT_MONSTER_NAME (*_0xkPiwVI.dat) 提取怪物 ID->繁體中文 及 英文名(小写)->繁體中文 映射。"""
+    by_id: dict[str, str] = {}
+    by_en: dict[str, str] = {}
+    if not work_texts_dir.is_dir():
+        return by_id, by_en
+
+    root_dir = Path(__file__).resolve().parent.parent
+    manifest = load_manifest_cache_from_paths(
+        work_texts_dir.parent.parent / "manifest_cache.json",
+        root_dir / "source" / "apk" / "manifest_cache.json",
+    )
+    mon_tok = "0xkPiwVI"
+    pfx = "MST_MONSTER_NAME_"
+    orig_en_by_key: dict[str, str] = {}
+    if offline_texts_dir and offline_texts_dir.is_dir():
+        en_files = get_latest_files(offline_texts_dir)
+        if mon_tok in en_files:
+            _, en_plains = read_dat_as_plains(en_files[mon_tok][1], manifest.get(mon_tok))
+            for blk in (en_plains or ()):
+                for ln in blk.splitlines():
+                    if "^" in ln:
+                        pts = ln.split("^")
+                        if len(pts) >= 2 and pts[0].startswith(pfx) and pts[1].strip():
+                            orig_en_by_key[pts[0].strip()] = pts[1].strip()
+
+    files = get_latest_files(work_texts_dir)
+    if mon_tok not in files:
+        return by_id, by_en
+    _, plains = read_dat_as_plains(files[mon_tok][1], manifest.get(mon_tok))
+    for blk in (plains or ()):
+        for line in blk.splitlines():
+            if "^" not in line:
+                continue
+            parts = line.split("^")
+            if len(parts) < 2:
+                continue
+            k, zh = parts[0].strip(), parts[1].strip()
+            if not k.startswith(pfx) or not zh or not _CJK_RE.search(zh):
+                continue
+            mid = k[len(pfx) :]
+            by_id[mid] = zh
+            en_cand = orig_en_by_key.get(k) or (parts[2].strip() if len(parts) >= 3 else "")
+            if en_cand and en_cand != "<NA>" and not _CJK_RE.search(en_cand):
+                by_en.setdefault(en_cand.lower(), zh)
+    return by_id, by_en
+
+
+def _lookup_monster_zh(
+    mid: str,
+    raw_name: str,
+    by_id: dict[str, str],
+    by_en: dict[str, str],
+) -> str | None:
+    """按怪物 ID（含去后缀回退）或原名英文小写查找繁體中文译名。"""
+    s_id = str(mid or "").strip()
+    if s_id:
+        zh = by_id.get(s_id) or by_id.get(re.sub(r"[A-Za-z_]+$", "", s_id))
+        if zh:
+            return zh
+    nm = str(raw_name or "").strip()
+    if nm and not _CJK_RE.search(nm):
+        return by_en.get(nm.lower())
+    return None
+
+
+def _localize_monster_tsv(
+    raw_bytes: bytes,
+    by_id: dict[str, str],
+    by_en: dict[str, str],
+) -> tuple[bytes, int]:
+    """汉化 F_MONSTER_MST.tsv / F_MONSTER_PARTS_MST.tsv 中的怪物名称 (G4L0YIB2)。"""
+    lines = raw_bytes.decode("utf-8").splitlines()
+    if not lines or not lines[0].startswith("#"):
+        return raw_bytes, 0
+    fields = [str(f) for f in (json.loads(lines[0][1:].strip()).get("fields") or [])]
+    if "xqartN26" not in fields or "G4L0YIB2" not in fields:
+        return raw_bytes, 0
+    idx_id = fields.index("xqartN26")
+    idx_nm = fields.index("G4L0YIB2")
+    changed = 0
+    out_lines = [lines[0]]
+    for ln in lines[1:]:
+        if not ln:
+            continue
+        cells = ln.split("\t")
+        if len(cells) == len(fields):
+            zh = _lookup_monster_zh(cells[idx_id], cells[idx_nm], by_id, by_en)
+            if zh and zh != cells[idx_nm]:
+                cells[idx_nm] = zh
+                changed += 1
+            out_lines.append("\t".join(cells))
+        else:
+            out_lines.append(ln)
+    if changed == 0:
+        return raw_bytes, 0
+    return ("\n".join(out_lines) + "\n").encode("utf-8"), changed
+
+
+def _localize_monster_json(
+    raw_bytes: bytes,
+    by_id: dict[str, str],
+    by_en: dict[str, str],
+    is_battle_names: bool = False,
+) -> tuple[bytes, int]:
+    """汉化 battle_names.json['monster'] 或遭遇战 JSON 中的 local_monster_names 与 wbet57nF/bV34YIJQ.G4L0YIB2。"""
+    data = json.loads(raw_bytes.decode("utf-8"))
+    changed = 0
+    if is_battle_names:
+        m = data.get("monster")
+        if isinstance(m, dict):
+            for mid, raw_nm in list(m.items()):
+                zh = _lookup_monster_zh(str(mid), str(raw_nm or ""), by_id, by_en)
+                if zh and zh != raw_nm:
+                    m[mid] = zh
+                    changed += 1
+    else:
+        lmn = data.get("local_monster_names")
+        if isinstance(lmn, dict):
+            for mid, raw_nm in list(lmn.items()):
+                zh = _lookup_monster_zh(str(mid), str(raw_nm or ""), by_id, by_en)
+                if zh and zh != raw_nm:
+                    lmn[mid] = zh
+                    changed += 1
+
+        def _walk(obj):
+            nonlocal changed
+            if isinstance(obj, dict):
+                for key in ("wbet57nF", "bV34YIJQ", "F_MONSTER_MST", "F_MONSTER_PARTS_MST"):
+                    rows = obj.get(key)
+                    if isinstance(rows, list):
+                        for r in rows:
+                            if isinstance(r, dict) and "xqartN26" in r and "G4L0YIB2" in r:
+                                zh = _lookup_monster_zh(str(r.get("xqartN26") or ""), str(r.get("G4L0YIB2") or ""), by_id, by_en)
+                                if zh and zh != r["G4L0YIB2"]:
+                                    r["G4L0YIB2"] = zh
+                                    changed += 1
+                for k, v in obj.items():
+                    if k not in ("local_monster_names", "wbet57nF", "bV34YIJQ", "F_MONSTER_MST", "F_MONSTER_PARTS_MST"):
+                        _walk(v)
+            elif isinstance(obj, list):
+                for it in obj:
+                    _walk(it)
+
+        _walk(data)
+
+    if changed == 0:
+        return raw_bytes, 0
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), changed
+
+
 def _load_monster_skill_zh_maps(work_texts_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
     """从 work/localized_texts/en 提取怪物技能 ID->繁中 及 英文技能名(小写)->繁中 映射。"""
     by_id: dict[str, str] = {}
@@ -356,6 +510,8 @@ def patch_game_assets_apk(
     drop_rate_mult: float = 10.0,
     drop_count_mult: float = 10.0,
     reward_mult: float | None = None,
+    zh_sd_dir: Path | None = None,
+    offline_texts_dir: Path | None = None,
 ) -> bool:
     """将 game-assets.apk 内置的 zh 启动文案、引导 UI 包覆盖到 en 路径，并按需汉化官方礼包名与调整掉落/经验/金币倍率。"""
     if not src_apk.is_file():
@@ -370,8 +526,10 @@ def patch_game_assets_apk(
     zh_cpk_entry       = "assets/cpk/zh/sd/resources/resources_pretutorial.cpk"
     en_cpk_entry       = "assets/cpk/en/sd/resources/resources_pretutorial.cpk"
     bundles_json_entry = "assets/rules/global_bundles.json"
+    monster_tsv_entry  = "assets/rules/content/battle/F_MONSTER_MST.tsv"
     parts_tsv_entry    = "assets/rules/content/battle/F_MONSTER_PARTS_MST.tsv"
     skill_tsv_entry    = "assets/rules/content/battle/F_MONSTER_SKILL_MST.tsv"
+    battle_names_entry = "assets/rules/battle_names.json"
     bst_json_entry     = "assets/rules/content/battle_skill_translations.json"
     json_battle_entries = (
         ("assets/rules/event_battles.json", True, False),
@@ -383,10 +541,11 @@ def patch_game_assets_apk(
 
     bundle_en_to_zh = _load_bundle_en_to_zh(work_texts_dir) if work_texts_dir else {}
     skill_by_id, skill_by_en = _load_monster_skill_zh_maps(work_texts_dir) if work_texts_dir else ({}, {})
+    mon_by_id, mon_by_en = _load_monster_name_zh_maps(work_texts_dir, offline_texts_dir) if work_texts_dir else ({}, {})
 
     out_apk.parent.mkdir(parents=True, exist_ok=True)
     tmp_apk = out_apk.with_suffix(".apk.tmp")
-    bundle_patched = skill_patched = drop_entries_scaled = reward_fields_scaled = 0
+    bundle_patched = skill_patched = monster_patched = banner_art_patched = drop_entries_scaled = reward_fields_scaled = 0
 
     with zipfile.ZipFile(src_apk, "r") as zin:
         names = set(zin.namelist())
@@ -441,6 +600,53 @@ def patch_game_assets_apk(
                         drop_entries_scaled += c_drop
                         reward_fields_scaled += c_rew
 
+        if mon_by_id or mon_by_en:
+            if battle_names_entry in names:
+                raw_bn = replacements.get(battle_names_entry) or zin.read(battle_names_entry)
+                new_bn, mc = _localize_monster_json(raw_bn, mon_by_id, mon_by_en, is_battle_names=True)
+                if mc > 0:
+                    replacements[battle_names_entry] = new_bn
+                    monster_patched += mc
+            for m_tsv in (monster_tsv_entry, parts_tsv_entry):
+                if m_tsv in names:
+                    raw_mt = replacements.get(m_tsv) or zin.read(m_tsv)
+                    new_mt, mc = _localize_monster_tsv(raw_mt, mon_by_id, mon_by_en)
+                    if mc > 0:
+                        replacements[m_tsv] = new_mt
+                        monster_patched += mc
+            for m_json in (
+                "assets/rules/event_battles.json",
+                "assets/rules/event_encounters.json",
+                "assets/rules/colosseum_encounters.json",
+            ):
+                if m_json in names:
+                    raw_mj = replacements.get(m_json) or zin.read(m_json)
+                    new_mj, mc = _localize_monster_json(raw_mj, mon_by_id, mon_by_en, is_battle_names=False)
+                    if mc > 0:
+                        replacements[m_json] = new_mj
+                        monster_patched += mc
+
+        if zh_sd_dir and zh_sd_dir.is_dir():
+            zh_banner_by_name: dict[str, Path] = {}
+            for zp in zh_sd_dir.rglob("*.png"):
+                if zp.is_file():
+                    zh_banner_by_name.setdefault(zp.name.lower(), zp)
+            for arc in sorted(names):
+                if arc.startswith("assets/rules/assets/banner_art/") and arc.lower().endswith(".png"):
+                    zh_p = zh_banner_by_name.get(Path(arc).name.lower())
+                    if not zh_p:
+                        continue
+                    en_raw = zin.read(arc)
+                    zh_raw = zh_p.read_bytes()
+                    if (
+                        len(en_raw) >= 24 and len(zh_raw) >= 24
+                        and en_raw[:8] == b"\x89PNG\r\n\x1a\n"
+                        and zh_raw[:8] == b"\x89PNG\r\n\x1a\n"
+                        and en_raw[16:24] == zh_raw[16:24]
+                    ):
+                        replacements[arc] = zh_raw
+                        banner_art_patched += 1
+
         with zipfile.ZipFile(tmp_apk, "w", allowZip64=False) as zout:
             for info in zin.infolist():
                 out_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
@@ -456,7 +662,7 @@ def patch_game_assets_apk(
 
     tmp_apk.replace(out_apk)
     print(
-        f"game-assets.apk 汉化完成！已覆盖引导 UI 包、启动提示文案，汉化 {bundle_patched} 条官方礼包名与 {skill_patched:,} 条敌方技能名，"
+        f"game-assets.apk 汉化完成！已覆盖引导 UI 包、启动提示文案，汉化 {bundle_patched} 条官方礼包名、{skill_patched:,} 条敌方技能名、{monster_patched:,} 条内置怪物名与 {banner_art_patched} 张内置卡池图，"
         f"按 {drop_rate_mult:g}x 掉率 / {drop_count_mult:g}x 掉落量调整 {drop_entries_scaled:,} 条掉落项，"
         f"按 {reward_mult:g}x 调整 {reward_fields_scaled:,} 条 Gil/兵员EXP 字段 -> {out_apk}"
     )
@@ -836,6 +1042,7 @@ def main():
     ap.add_argument("--drop-count-mult", type=float, default=10.0, help="战斗掉落数量倍率（默认 10.0，作用于可堆叠道具/碎片，填 1 保留原版）")
     ap.add_argument("--reward-mult",     type=float, default=None, help="Gil / 兵员EXP / Rank EXP 倍率（默认跟随 --drop-count-mult，填 1 保留原版）")
     ap.add_argument("--lapis-mult",      type=float, default=10.0, help="关卡挑战宝石倍率（默认 10.0，填 1 保留原版）")
+    ap.add_argument("--zh-sd",           default="",               help="繁中归档 zh/sd 目录（用于替换 game-assets.apk 内置 banner_art 图片）")
     ap.add_argument("--release-dir",     default="",               help="官方 release 目录（默认与 offline-root 同级的 release）")
     args = ap.parse_args()
 
@@ -851,6 +1058,8 @@ def main():
         drop_rate_mult=args.drop_rate_mult,
         drop_count_mult=args.drop_count_mult,
         reward_mult=reward_mult,
+        zh_sd_dir=Path(args.zh_sd) if args.zh_sd else None,
+        offline_texts_dir=offline_root / "native" / "localized_texts" / "en",
     )
     patch_mission_mst_rank_gil(
         release_dir,

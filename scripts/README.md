@@ -11,15 +11,15 @@
 ### 1. 统一调度入口
 
 - **[build_all.ps1](build_all.ps1)**：PowerShell 交互菜单与命令行批处理入口。
-  - 支持交互运行：`.\build_all.ps1`
+  - 支持交互运行：`.\build_all.ps1`（可选 `-Channel official|beta`、`-NoFetchLatest`）
   - 支持参数化非交互运行：
     ```powershell
-    .\build_all.ps1 -Action 7 -DropRateMult 10 -DropCountMult 10 -LapisMult 10
+    .\build_all.ps1 -Action 0 -Channel official -DropRateMult 10 -DropCountMult 10 -LapisMult 10
     ```
   - 菜单功能一览：
     - `0`：清理旧 `work` 与旧分包数据（保留已修补 APK），连续执行步骤 `1 ~ 9`
     - `1` ~ `9`：分步执行素材准备、本土化、额外资源/倍率、整合打包与词典导出
-    - `a`：自动反编译、注入纯离线补丁并重签名 APK（每版官方 APK 只需执行一次）
+    - `a`：自动反编译、注入纯离线/权限/Smali界面及 `libgame.so` 汉化补丁（读取 `--work` 内嵌词表）并重签名 APK
     - `s`：统计系统文本本土化覆盖率
     - `c`：清空 `work/` 与 `release_repack/`
     - `q`：退出
@@ -29,17 +29,17 @@
 | 执行顺序 | 脚本 | 核心作用 |
 | :--- | :--- | :--- |
 | 前置基础 | [ffbe_utils.py](ffbe_utils.py) | `FFBE_AES` / AES-128 加解密、`manifest_cache.json` 加载、`.dat` 明文/密文统一读写 |
-| 前置基础 | [ffbe_cpk.py](ffbe_cpk.py) | CRI CPK（UTF 表）解包与重构打包库 |
-| 步骤 1 | [sync_release.py](sync_release.py) | 读取 `release/latest.json`，清理废包并校验/下载缺失的官方 `.zip` 与 APK |
+| 前置基础 | [ffbe_cpk.py](ffbe_cpk.py) | CRI CPK（`@UTF` 表）解包、新增条目追加写回与重构打包库 |
+| 步骤 1 | [sync_release.py](sync_release.py) | 支持 `--channel official\|beta` 与 `--fetch-latest` 拉取远端 `latest.json`，清理废包并校验/下载缺失分包与 APK |
 | 步骤 2 | [extract_archive.py](extract_archive.py) | 从 `source/FFBE_GL.zip` 解压本土化文本、UI 图片与剧情资源至 `source/archive` |
 | 步骤 3 | [extract_clean_offline.py](extract_clean_offline.py) | 从 `release/` 提取纯净原版离线底包至 `source/offline` |
-| 步骤 4 | [make_zh_patch.py](make_zh_patch.py) | 解析 APK 中 `libgame.so` 清单，注入本土化文本至 `work/localized_texts/en` 与 `work/text_decoded/*.ndjson` |
-| 步骤 5 | [sync_sd_cpk.py](sync_sd_cpk.py) | 同步 `zh/sd` 本土化 UI 图片及从对应 CPK 提取替换 `cpk_extract/en` 预解包素材 |
+| 步骤 4 | [make_zh_patch.py](make_zh_patch.py) | 解析 APK 中 `libgame.so` 清单，结合 `zh_patch_dict.json`（9,022 条）与 JSON 战斗脚本块注入本土化文本至 `work/localized_texts/en` 与 `work/text_decoded/*.ndjson` |
+| 步骤 5 | [sync_sd_cpk.py](sync_sd_cpk.py) | 同步 `zh/sd` UI 图片（含 `gacha/main<->sub` 跨目录补充）、`cpk_extract/en`、`gacha_community/art` 与 `Ver328_banner1.cpk` 4 张交换商店横幅 |
 | 步骤 6 | [patch_event_cpk.py](patch_event_cpk.py) | 遍历 `common_lang`（SD/HD）全目录，对剧情与城镇对话 CPK 进行精准替换重打包 |
-| 步骤 7 | [patch_extras.py](patch_extras.py) | 额外资源本土化（`game-assets.apk`、54 个武具 HTML、礼包名、怪兽名、敌人技能）与战斗/任务倍率调整 |
-| 步骤 8 | [repack_all_clean.py](repack_all_clean.py) | 合并底包与 `work/` 生成去重分包 `data_*.zip` 与 `latest.json` |
+| 步骤 7 | [patch_extras.py](patch_extras.py) | 额外资源本土化（`game-assets.apk` 内置 `banner_art`/怪物表/技能表、54 个武具 HTML、礼包名）与战斗/任务倍率调整 |
+| 步骤 8 | [repack_all_clean.py](repack_all_clean.py) | 合并底包与 `work/`（自动剔除被改写表的旧 `prepared_tables` 缓存）生成去重分包 `data_*.zip` 与 `latest.json` |
 | 步骤 9 | [export_names_json.py](export_names_json.py) | 导出兵员/装备/道具/能力本土化名称至 `save_editor_web/names.json` |
-| 选项 `a` | [patch_apk.py](patch_apk.py) | 调用 `apktool` + `uber-apk-signer` 注入纯离线与存储权限补丁并用固定密钥库签名 |
+| 选项 `a` | [patch_apk.py](patch_apk.py) | 调用 `apktool` + `uber-apk-signer` 注入纯离线与存储权限补丁、汉化下载/多存档 Smali 文案与 `libgame.so` `.rodata`/内嵌词表并用固定密钥库签名 |
 | 统计 | [stat_zh_coverage.py](stat_zh_coverage.py) | 映射官方表名并按模块分类统计 `work/localized_texts/en` 的本土化覆盖率 |
 
 ### 3. 工具与密钥文件

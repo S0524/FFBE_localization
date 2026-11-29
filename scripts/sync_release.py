@@ -22,6 +22,11 @@ ROOT_DIR    = Path(__file__).resolve().parent.parent
 DEFAULT_RELEASE = ROOT_DIR / "release"
 DEFAULT_APK_DIR = ROOT_DIR / "source" / "apk"
 
+CHANNEL_MANIFEST_URLS: dict[str, str] = {
+    "official": "https://raw.githubusercontent.com/Elvlin/exvius-offline/main/update/latest.json",
+    "beta":     "https://raw.githubusercontent.com/Elvlin/exvius-offline-beta/main/update/latest.json",
+}
+
 # 下载进度打印锁，防止多线程输出交错
 _print_lock = threading.Lock()
 
@@ -129,10 +134,37 @@ def _download_task(item: dict) -> str:
     return item["dest"].name
 
 
+def fetch_latest_manifest(manifest_url: str, dest: Path, channel: str) -> None:
+    """从上游 GitHub 仓库拉取 latest.json 并校验后原子替换本地清单。"""
+    print(f"正在拉取上游清单 [{channel}]: {manifest_url}")
+    req = urllib.request.Request(
+        manifest_url,
+        headers={"User-Agent": "FFBE_localization-Sync/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = resp.read()
+    data = json.loads(raw.decode("utf-8"))
+    packs = [p for p in data.get("packs", []) if not str(p.get("id", "")).startswith("zh-tw-")]
+    if len(packs) < 5:
+        raise RuntimeError(f"远端 latest.json 的 packs 数量异常（{len(packs)} 个），中止覆盖本地清单")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.read_bytes() == raw:
+        print(f"  [清单最新] revision={data.get('revision', '?')} | version={data.get('version', '?')} | packs={len(packs)}")
+        return
+    tmp = dest.with_suffix(".json.tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(dest)
+    print(f"  [清单已更新] revision={data.get('revision', '?')} | version={data.get('version', '?')} | packs={len(packs)} -> {dest}")
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="根据 release/latest.json 自动清理过期分包并核对缺失更新")
+    ap = argparse.ArgumentParser(description="同步上游 latest.json 并清理过期分包、下载缺失更新与 APK")
     ap.add_argument("--release",      default=str(DEFAULT_RELEASE), help="官方 release 目录（含 latest.json）")
     ap.add_argument("--apk-dir",      default=str(DEFAULT_APK_DIR), help="存放待处理官方 APK 的目录")
+    ap.add_argument("--channel",      choices=tuple(CHANNEL_MANIFEST_URLS.keys()), default="official",
+                    help="上游发布源（official=正式版 Elvlin/exvius-offline，beta=测试版 Elvlin/exvius-offline-beta，默认 official）")
+    ap.add_argument("--manifest-url", default="",                   help="手动指定远端 latest.json 下载地址（覆盖 --channel）")
+    ap.add_argument("--fetch-latest", action="store_true",          help="同步前先从 GitHub 拉取最新 latest.json 覆盖本地清单")
     ap.add_argument("--dry-run",      action="store_true",          help="仅预览要删除和缺失的文件，不实际操作")
     ap.add_argument("--download",     action="store_true",          help="自动下载 latest.json 中缺失的 .zip 分包与新版 APK")
     ap.add_argument("--verify-sha256", action="store_true",         help="同时校验已有文件的 SHA-256（较耗时）")
@@ -148,6 +180,9 @@ def main() -> None:
     release_dir   = Path(args.release)
     apk_dir       = Path(args.apk_dir)
     manifest_path = release_dir / "latest.json"
+    if args.fetch_latest:
+        url = args.manifest_url.strip() or CHANNEL_MANIFEST_URLS[args.channel]
+        fetch_latest_manifest(url, manifest_path, args.channel)
     if not manifest_path.is_file():
         raise FileNotFoundError(f"找不到清单文件: {manifest_path}")
 

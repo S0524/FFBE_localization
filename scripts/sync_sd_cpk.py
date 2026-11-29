@@ -6,12 +6,14 @@
    覆盖 static/cpk_extract/en 下的同名文件（如 area / banner / gacha 解包图）。
 """
 import argparse
+import json
 import re
 import shutil
+import zipfile
 from collections import Counter
 from pathlib import Path
 
-from ffbe_cpk import extract_files_from_cpk
+from ffbe_cpk import extract_files_from_cpk, patch_cpk_add_files
 
 VER_PAT = re.compile(r"^Ver(\d+)_(.+)$")
 
@@ -55,17 +57,86 @@ def find_zh_file(rel_dir: Path, filename: str, ver_map: dict, plain_map: dict) -
     return None
 
 
+def _png_dim_bytes(hdr: bytes) -> tuple[int, int] | None:
+    """从 PNG 字节头提取宽高像素尺寸。"""
+    if len(hdr) >= 24 and hdr[:8] == b"\x89PNG\r\n\x1a\n":
+        return int.from_bytes(hdr[16:20], "big"), int.from_bytes(hdr[20:24], "big")
+    return None
+
+
 def _png_dim(p: Path) -> tuple[int, int] | None:
     """读取 PNG 文件头中的宽高尺寸（像素），非 PNG 或读取失败返回 None。"""
     try:
         with p.open("rb") as f:
-            hdr = f.read(24)
-        if len(hdr) == 24 and hdr[:8] == b"\x89PNG\r\n\x1a\n":
-            w, h = hdr[16:20], hdr[20:24]
-            return int.from_bytes(w, "big"), int.from_bytes(h, "big")
+            return _png_dim_bytes(f.read(24))
     except OSError:
-        pass
+        return None
+
+
+def _gacha_sibling_dir(rel_dir: Path) -> Path | None:
+    """对 static_banner/gacha/main 与 sub 互查兜底目录。"""
+    parts = rel_dir.as_posix().split("/")
+    if len(parts) == 3 and parts[0] == "static_banner" and parts[1] == "gacha":
+        if parts[2] == "main":
+            return Path("static_banner/gacha/sub")
+        if parts[2] == "sub":
+            return Path("static_banner/gacha/main")
     return None
+
+
+def sync_gacha_community_art(release_dir: Path, out_gacha_dir: Path, zh_root: Path) -> tuple[int, int]:
+    """从官方 release 分包扫描 static/gacha_community/art/*.png，匹配 zh/sd 同名同尺寸图片输出到 work/gacha_community。"""
+    manifest = release_dir / "latest.json"
+    if not manifest.is_file():
+        return 0, 0
+
+    zh_by_name: dict[str, Path] = {}
+    for p in zh_root.rglob("*.png"):
+        if p.is_file():
+            zh_by_name.setdefault(strip_ver(p.name).lower(), p)
+
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    art_sources: dict[str, Path] = {}
+    for pk in data.get("packs", []):
+        if str(pk.get("id", "")).startswith("zh-tw-"):
+            continue
+        zp = release_dir / str(pk.get("url", "")).rsplit("/", 1)[-1]
+        if not zp.is_file():
+            continue
+        with zipfile.ZipFile(zp, "r") as zf:
+            for name in zf.namelist():
+                if name.startswith("static/gacha_community/art/") and name.lower().endswith(".png"):
+                    art_sources[name] = zp
+
+    replaced = skipped = 0
+    dim_cache: dict[Path, tuple[int, int] | None] = {}
+    by_zip: dict[Path, list[str]] = {}
+    for arc, zp in art_sources.items():
+        fname = Path(arc).name.lower()
+        if fname in zh_by_name:
+            by_zip.setdefault(zp, []).append(arc)
+        else:
+            skipped += 1
+
+    for zp, arcs in sorted(by_zip.items()):
+        with zipfile.ZipFile(zp, "r") as zf:
+            for arc in arcs:
+                zh_file = zh_by_name[Path(arc).name.lower()]
+                with zf.open(arc) as f:
+                    en_dim = _png_dim_bytes(f.read(24))
+                if zh_file not in dim_cache:
+                    dim_cache[zh_file] = _png_dim(zh_file)
+                zh_dim = dim_cache[zh_file]
+                if en_dim is not None and zh_dim is not None and en_dim != zh_dim:
+                    skipped += 1
+                    continue
+                rel_out = arc[len("static/gacha_community/"):]
+                dst = out_gacha_dir / rel_out
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(zh_file, dst)
+                replaced += 1
+
+    return replaced, skipped
 
 
 def sync_cpk_extract(en_extract: Path, out_extract: Path, ver_map: dict, plain_map: dict) -> tuple[int, int]:
@@ -114,11 +185,13 @@ def sync_cpk_extract(en_extract: Path, out_extract: Path, ver_map: dict, plain_m
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--en-sd",           required=True, help="离线版原版 en/sd 目录")
-    ap.add_argument("--zh-sd",           required=True, help="CDN 档案里的 zh/sd 目录")
-    ap.add_argument("--out",             required=True, help="输出目录（例如 work/en/sd）")
-    ap.add_argument("--en-cpk-extract",  default="",    help="离线版 static/cpk_extract/en 目录")
-    ap.add_argument("--out-cpk-extract", default="",    help="输出 work/cpk_extract/en 目录")
+    ap.add_argument("--en-sd",              required=True, help="离线版原版 en/sd 目录")
+    ap.add_argument("--zh-sd",              required=True, help="CDN 档案里的 zh/sd 目录")
+    ap.add_argument("--out",                required=True, help="输出目录（例如 work/en/sd）")
+    ap.add_argument("--en-cpk-extract",     default="",    help="离线版 static/cpk_extract/en 目录")
+    ap.add_argument("--out-cpk-extract",    default="",    help="输出 work/cpk_extract/en 目录")
+    ap.add_argument("--release-dir",        default="",    help="官方 release 目录（用于补充 gacha_community 繁中横幅）")
+    ap.add_argument("--out-gacha-community",default="",    help="输出 work/gacha_community 目录")
     args = ap.parse_args()
 
     en_root  = Path(args.en_sd)
@@ -126,7 +199,7 @@ def main():
     out_root = Path(args.out)
 
     ver_map, plain_map = index_zh(zh_root)
-    copied = missed = skipped_dim = 0
+    copied = missed = skipped_dim = cross_dir_hits = 0
     copied_ext: Counter[str] = Counter()
     missed_ext: Counter[str] = Counter()
 
@@ -136,17 +209,26 @@ def main():
         rel_dir = p.parent.relative_to(en_root)
         ext     = p.suffix.lower() or "(无后缀)"
         src     = find_zh_file(rel_dir, p.name, ver_map, plain_map)
+        from_sibling = False
+        if src is None and p.suffix.lower() == ".png":
+            sib = _gacha_sibling_dir(rel_dir)
+            if sib is not None:
+                src = find_zh_file(sib, p.name, ver_map, plain_map)
+                from_sibling = src is not None
         if src and p.suffix.lower() == ".png":
             sd, dd = _png_dim(p), _png_dim(src)
             if sd is not None and dd is not None and sd != dd:
                 skipped_dim += 1
                 src = None
+                from_sibling = False
 
         if src:
             dst = out_root / rel_dir / p.name
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             copied += 1
+            if from_sibling:
+                cross_dir_hits += 1
             copied_ext[ext] += 1
         else:
             missed += 1
@@ -160,7 +242,7 @@ def main():
     dim_note = f"（跳过尺寸不符 {skipped_dim} 个）" if skipped_dim else ""
     print(f"完成！成功匹配并生成中文素材: {copied} 个，未匹配保留原版: {missed} 个{dim_note}")
     print(f"  - UI 界面包 (.cpk): 匹配 {cpk_hit} / {cpk_total}")
-    print(f"  - 活动/召唤横幅 (.png): 匹配 {png_hit} / {png_total}（其余多为离线版复原的独立英文横幅，无繁中档案）")
+    print(f"  - 活动/召唤横幅 (.png): 匹配 {png_hit} / {png_total}（含跨子目录 gacha/main<->sub 同尺寸补充 {cross_dir_hits} 个；其余多为离线版独立英文横幅，无繁中档案）")
     print(f"输出目录: {out_root}")
 
     if args.en_cpk_extract and args.out_cpk_extract:
@@ -171,6 +253,31 @@ def main():
             plain_map,
         )
         print(f"CPK 预解包图集同步: 提取繁中 {ext_ok:,} 个，未匹配保留原版 {ext_miss:,} 个 -> {args.out_cpk_extract}")
+
+    if args.release_dir and args.out_gacha_community:
+        gc_ok, gc_skip = sync_gacha_community_art(
+            Path(args.release_dir),
+            Path(args.out_gacha_community),
+            zh_root,
+        )
+        print(f"社区卡池插画同步: 替换繁中 {gc_ok} 个，无对应保留 {gc_skip} 个 -> {args.out_gacha_community}")
+
+    custom_banner_dir = Path(__file__).resolve().parent / "custom_banners"
+    if custom_banner_dir.is_dir():
+        banner_payloads = {p.name: p.read_bytes() for p in sorted(custom_banner_dir.glob("*.png"))}
+        if banner_payloads:
+            if args.out_cpk_extract:
+                ext_bdir = Path(args.out_cpk_extract) / "banner" / "Ver328_banner1"
+                if ext_bdir.is_dir():
+                    for bname, bdata in banner_payloads.items():
+                        (ext_bdir / bname).write_bytes(bdata)
+            bcpk = out_root / "banner" / "Ver328_banner1.cpk"
+            if not bcpk.is_file() and (en_root / "banner" / "Ver328_banner1.cpk").is_file():
+                bcpk.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(en_root / "banner" / "Ver328_banner1.cpk", bcpk)
+            if bcpk.is_file():
+                chg = patch_cpk_add_files(bcpk, banner_payloads)
+                print(f"Ver328_banner1.cpk 補齊 {len(banner_payloads)} 張交換商店橫幅: {'已寫入' if chg else '已存在（略過）'}")
 
 
 if __name__ == "__main__":

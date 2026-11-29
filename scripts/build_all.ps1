@@ -7,6 +7,9 @@
 #>
 param(
     [string]$Action = "",
+    [ValidateSet("official", "beta")]
+    [string]$Channel = "official",
+    [switch]$NoFetchLatest,
     [double]$DropRateMult = -1,
     [double]$DropCountMult = -1,
     [double]$LapisMult = -1
@@ -64,8 +67,10 @@ function Invoke-Clean {
 
 # [1] 按 latest.json 校验并清理/下载官方 release 分包与 APK
 function Invoke-Step1 {
-    Write-Host "`n=== [1] 同步 latest.json 内容 ===" -ForegroundColor Cyan
-    python sync_release.py --release $Release --apk-dir "$Root\source\apk" --download
+    Write-Host "`n=== [1] 同步 latest.json 内容 (channel=$Channel) ===" -ForegroundColor Cyan
+    $syncArgs = @("sync_release.py", "--release", $Release, "--apk-dir", "$Root\source\apk", "--channel", $Channel, "--download")
+    if (-not $NoFetchLatest) { $syncArgs += "--fetch-latest" }
+    python @syncArgs
     if ($LASTEXITCODE -ne 0) { throw "步骤 [1] sync_release.py 执行失败" }
 }
 
@@ -102,7 +107,9 @@ function Invoke-Step5 {
         --zh-sd "$Archive\zh\sd" `
         --out "$Work\en\sd" `
         --en-cpk-extract "$OfflineRoot\static\cpk_extract\en" `
-        --out-cpk-extract "$Work\cpk_extract\en"
+        --out-cpk-extract "$Work\cpk_extract\en" `
+        --release-dir $Release `
+        --out-gacha-community "$Work\gacha_community"
     if ($LASTEXITCODE -ne 0) { throw "步骤 [5] sync_sd_cpk.py 执行失败" }
 }
 
@@ -159,6 +166,7 @@ function Invoke-Step7 {
     python patch_extras.py `
         --offline-root    $OfflineRoot `
         --work            $Work `
+        --zh-sd           "$Archive\zh\sd" `
         --drop-rate-mult  $rateM `
         --drop-count-mult $cntM `
         --lapis-mult      $lapisM
@@ -188,7 +196,7 @@ function Invoke-Step9 {
 # [a] 反编译、注入离线补丁与存储权限并重新签名 APK
 function Invoke-PatchApk([string]$Apk) {
     Write-Host "`n=== [a] 自动修补并签名离线版 APK ===" -ForegroundColor Cyan
-    python patch_apk.py --apk $Apk
+    python patch_apk.py --apk $Apk --work $Work
     if ($LASTEXITCODE -ne 0) { throw "选项 [a] patch_apk.py 执行失败" }
 }
 

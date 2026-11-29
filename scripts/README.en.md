@@ -11,15 +11,15 @@ This directory contains the full suite of automation scripts and tools for FFBE 
 ### 1.1 Unified Entry Point
 
 - **[build_all.ps1](build_all.ps1)**: PowerShell interactive menu and CLI batch entry point.
-  - Interactive mode: `.\build_all.ps1`
+  - Interactive mode: `.\build_all.ps1` (supports `-Channel official|beta`, `-NoFetchLatest`)
   - Non-interactive parameterized mode:
     ```powershell
-    .\build_all.ps1 -Action 7 -DropRateMult 10 -DropCountMult 10 -LapisMult 10
+    .\build_all.ps1 -Action 0 -Channel official -DropRateMult 10 -DropCountMult 10 -LapisMult 10
     ```
   - Menu options:
     - `0`: Clean old `work/` and repacked data chunks (keeps already-patched APK), then run Steps `1`–`9` sequentially
     - `1`–`9`: Run individual stages (asset prep, localization, extra assets/multipliers, clean repackaging, dictionary export)
-    - `a`: Decompile, inject offline & storage-permission patches, and re-sign the APK (only needed once per base APK update)
+    - `a`: Decompile, inject offline, storage-permission, Smali download/save UI & `libgame.so` `.rodata`/embedded table patches (reading `--work`), and re-sign the APK
     - `s`: Report system text localization coverage
     - `c`: Clear `work/` and `release_repack/`
     - `q`: Quit
@@ -29,17 +29,17 @@ This directory contains the full suite of automation scripts and tools for FFBE 
 | Order | Script | Role |
 | :--- | :--- | :--- |
 | Core Helper | [ffbe_utils.py](ffbe_utils.py) | `FFBE_AES` / AES-128 encryption & decryption, `manifest_cache.json` loading, unified plaintext/encrypted `.dat` I/O |
-| Core Helper | [ffbe_cpk.py](ffbe_cpk.py) | CRI CPK (`@UTF` table) unpacking, `_sg.txt` extraction, and in-place repacking |
-| Step 1 | [sync_release.py](sync_release.py) | Reads `release/latest.json`, removes obsolete packs, and verifies/downloads missing official `.zip` packs and APK |
+| Core Helper | [ffbe_cpk.py](ffbe_cpk.py) | CRI CPK (`@UTF` table) unpacking, `_sg.txt` extraction, entry appending, and in-place repacking |
+| Step 1 | [sync_release.py](sync_release.py) | Fetches remote `latest.json` (`--channel official\|beta --fetch-latest`), removes obsolete packs, and downloads missing `.zip` packs and APK |
 | Step 2 | [extract_archive.py](extract_archive.py) | Extracts localized texts, UI images, and story resources from `source/FFBE_GL.zip` to `source/archive` |
 | Step 3 | [extract_clean_offline.py](extract_clean_offline.py) | Extracts the clean vanilla offline baseline from `release/` to `source/offline` |
-| Step 4 | [make_zh_patch.py](make_zh_patch.py) | Parses the `libgame.so` manifest from the APK and injects localized text into `work/localized_texts/en` and `work/text_decoded/*.ndjson` |
-| Step 5 | [sync_sd_cpk.py](sync_sd_cpk.py) | Syncs `zh/sd` localized UI assets and extracts matching pre-unpacked assets into `cpk_extract/en` |
+| Step 4 | [make_zh_patch.py](make_zh_patch.py) | Parses the `libgame.so` manifest and injects localized text (with `zh_patch_dict.json` 9,022-entry fallback & JSON battle script blocks) into `work/localized_texts/en` and `work/text_decoded/*.ndjson` |
+| Step 5 | [sync_sd_cpk.py](sync_sd_cpk.py) | Syncs `zh/sd` UI images (with `gacha/main<->sub` fallback), `cpk_extract/en`, `gacha_community/art`, and adds 4 custom exchange banners to `Ver328_banner1.cpk` |
 | Step 6 | [patch_event_cpk.py](patch_event_cpk.py) | Scans all `common_lang` (`sd`/`hd`) CPKs and performs strict same-pack `_sg.txt` localization |
-| Step 7 | [patch_extras.py](patch_extras.py) | Localizes extra assets (`game-assets.apk`, 54 Item World HTML pages, bundle names, monster names, enemy skills) and scales battle/mission multipliers |
-| Step 8 | [repack_all_clean.py](repack_all_clean.py) | Merges base packs with `work/` overrides into deduplicated `data_*.zip` packs and `latest.json` |
+| Step 7 | [patch_extras.py](patch_extras.py) | Localizes extra assets (`game-assets.apk` built-in `banner_art`/monsters/skills, 54 Item World HTML pages, bundle names) and scales battle/mission multipliers |
+| Step 8 | [repack_all_clean.py](repack_all_clean.py) | Merges base packs with `work/` overrides (evicting stale `prepared_tables` caches for overridden tables) into deduplicated `data_*.zip` packs and `latest.json` |
 | Step 9 | [export_names_json.py](export_names_json.py) | Exports localized unit/equipment/item/materia names to `save_editor_web/names.json` |
-| Option `a` | [patch_apk.py](patch_apk.py) | Invokes `apktool` + `uber-apk-signer` to inject offline & storage patches and sign with a fixed keystore |
+| Option `a` | [patch_apk.py](patch_apk.py) | Invokes `apktool` + `uber-apk-signer` to inject offline/storage patches, Smali UI localization, and `libgame.so` `.rodata`/embedded C++ text tables with a fixed keystore |
 | Stats | [stat_zh_coverage.py](stat_zh_coverage.py) | Maps official table names and reports localization coverage across `work/localized_texts/en` by module |
 
 ### 1.3 Tools & Keystore
